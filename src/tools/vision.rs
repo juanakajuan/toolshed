@@ -93,6 +93,15 @@ pub struct Photo {
     pub data: Vec<u8>,
 }
 
+/// WebP and JPEG XL, by content since names can be wrong. `magick -ping` finds no color profile in them.
+fn hides_profile(path: &Path) -> bool {
+    let mut head = [0; 12];
+    let read = std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head));
+    let webp = head.starts_with(b"RIFF") && head.ends_with(b"WEBP");
+    let jxl = head.starts_with(b"\xff\x0a") || head.starts_with(b"\0\0\0\x0cJXL ");
+    read.is_err() || webp || jxl
+}
+
 impl Photo {
     /// Reads any image ImageMagick knows. The pixels keep the color space of the file.
     pub fn read(job: &Job, path: &Path, name: &str) -> Result<Self> {
@@ -123,8 +132,13 @@ impl Photo {
         let mut input = std::ffi::OsString::from("rgba:");
         input.push(&raw);
         let profile = job.work("profile.icc");
+        let mut read_profile = Command::new("magick");
+        // Reads only the header, unless ImageMagick misses the profile that way.
+        if !hides_profile(source) {
+            read_profile.arg("-ping");
+        }
         // Fails when there is no profile, which is fine.
-        let _ = job.exec(Command::new("magick").arg(source).arg(&profile));
+        let _ = job.exec(read_profile.arg(source).arg(&profile));
         let mut cmd = Command::new("magick");
         cmd.args(["-size", &format!("{}x{}", self.width, self.height), "-depth", "8"]).arg(input);
         if profile.metadata().is_ok_and(|meta| meta.len() > 0) {
