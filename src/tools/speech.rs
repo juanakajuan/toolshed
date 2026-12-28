@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use super::media::{AUDIO_OR_VIDEO, clock, encode_from, ffmpeg, gif_filter, one, probe};
+use super::media::{self, AUDIO_OR_VIDEO, clock, ffmpeg, one, probe};
 use crate::format;
 use crate::jobs::{BatchSpec, Hero, Job, Output, missing_program, separate};
 use crate::options::{Group, Opt, Opts};
@@ -560,10 +560,10 @@ pub static DOWNLOAD: BatchSpec = BatchSpec {
                     bail!("This file has no video to turn into a GIF");
                 }
                 let file = format!("gif-{i}.gif");
-                let mut cmd = ffmpeg();
-                cmd.arg("-i").arg(source).arg("-an").args(["-filter_complex", &gif_filter(opts)]);
-                cmd.args(["-loop", if opts.on("loop") { "0" } else { "-1" }]).arg(job.work(&file));
-                encode_from(job, &mut cmd, info.duration, 0.8 + 0.2 * i as f32 / total as f32)?;
+                let input = |cmd: &mut Command| {
+                    cmd.arg("-i").arg(source);
+                };
+                media::gif(job, &info, info.duration, input, &file, 0.8 + 0.2 * i as f32 / total as f32)?;
                 let name = format!("{}.gif", source.file_stem().unwrap_or_default().to_string_lossy());
                 outputs.push(Output { path: job.work(&file), name });
             }
