@@ -12,7 +12,7 @@ use crate::catalog::Tool;
 use crate::format;
 use crate::jobs::free_path;
 use crate::options::{Group, Opt};
-use crate::store::Store;
+use crate::store::{OutputKind, Store};
 use crate::theme::{Theme, theme};
 use crate::tools::capture::{RecordEvent, Recorder, ScreenOptions, Source, Target, join_audio, on_wayland, record_audio, record_screen, recording_folder, rescue, sources};
 use super::capture::show_window;
@@ -31,9 +31,19 @@ fn timer(seconds: f64) -> String {
 
 /// Brings back a recording that was running when Toolshed last ended.
 fn look_for_lost(cx: &mut gpui::App) {
-    let root = Store::get(cx).output_root();
+    let folders = Store::get(cx).destinations().folders();
     cx.spawn(async move |cx| {
-        let found = aside(move || rescue(&root)).await;
+        let found = aside(move || {
+            let mut saved = Vec::new();
+            for folder in folders {
+                saved.extend(rescue(&folder));
+                if !saved.is_empty() {
+                    break;
+                }
+            }
+            saved
+        })
+        .await;
         if let Some(path) = found.into_iter().next() {
             cx.update(|cx| toast(format!("Saved an unfinished recording as {}", format::file_name(&path)), Some(path), cx));
         }
@@ -137,7 +147,7 @@ impl RecordAudioView {
             return;
         }
         if self.work.is_none() {
-            match recording_folder(&Store::get(cx).output_root()) {
+            match recording_folder(&Store::get(cx).destination_for(OutputKind::Audio)) {
                 Ok(work) => self.work = Some(work),
                 Err(err) => return toast_error(format!("{err:#}"), cx),
             }
@@ -423,7 +433,7 @@ impl RecordScreenView {
             microphone: opts.on("microphone"),
         };
         let hide = opts.on("hide");
-        let root = Store::get(cx).output_root();
+        let root = Store::get(cx).destination_for(OutputKind::Video);
         if let Err(err) = std::fs::create_dir_all(&root) {
             return toast_error(format!("Could not write to {}: {err}", format::tilde(&root)), cx);
         }

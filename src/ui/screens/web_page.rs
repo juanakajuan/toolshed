@@ -76,7 +76,7 @@ impl WebPageView {
                     Ok(path)
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let run = jobs::start(self.tool.name, &WEB_PAGE_TO_PDF, files, self.options.read(cx).opts().clone(), &Store::get(cx).output_root())?;
+            let run = jobs::start(self.tool.name, &WEB_PAGE_TO_PDF, files, self.options.read(cx).opts().clone(), &Store::get(cx).destinations())?;
             Ok((run, temp))
         });
         let (run, temp) = match made {
@@ -93,11 +93,16 @@ impl WebPageView {
                     this.rows[ix].1 = match event {
                         Event::Started(_) => State::Working(0.),
                         Event::Progress(_, done) => State::Working(done),
-                        Event::Finished(_, Ok(done)) => State::Done {
-                            name: done.files.first().map(|path| format::file_name(path)).unwrap_or_default().into(),
-                            bytes: done.bytes,
-                            note: done.note,
-                        },
+                        Event::Finished(_, Ok(done)) => {
+                            if let Some(folder) = done.files.first().and_then(|path| path.parent()) {
+                                this.folder = Some(folder.to_path_buf());
+                            }
+                            State::Done {
+                                name: done.files.first().map(|path| format::file_name(path)).unwrap_or_default().into(),
+                                bytes: done.bytes,
+                                note: done.note,
+                            }
+                        }
                         Event::Finished(_, Err(_)) if run.cancel.stopped() => State::Stopped,
                         Event::Finished(_, Err(err)) => State::Failed(err.into()),
                     };

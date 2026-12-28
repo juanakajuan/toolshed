@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,14 +13,14 @@ use crate::cli::{self, options, runs_without_window};
 use crate::format;
 use crate::jobs::{Cancel, Event};
 use crate::options::{Control, Opts};
-use crate::store::Store;
+use crate::store::{OutputKind, Store};
 use crate::tools::text::{Files, Live};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Longer results are saved to a file, so they don't flood the agent.
 const MAX_TEXT: usize = 100_000;
 
-const INSTRUCTIONS: &str = "Toolshed runs file, media, PDF, text and developer tools on the user’s machine. Give absolute paths. Originals are never changed: results get new names in output_dir, or in a new folder in the user’s Downloads. The answer lists the paths of the results.";
+const INSTRUCTIONS: &str = "Toolshed runs file, media, PDF, text and developer tools on the user’s machine. Give absolute paths. Originals are never changed: results get new names in output_dir, or in the folders from the user’s Toolshed settings. The answer lists the paths of the results.";
 
 fn schema(tool: &Tool) -> Value {
     let mut properties = Map::new();
@@ -211,8 +211,13 @@ impl Server {
                 let badge = result.badge.as_ref().map(|(badge, _)| badge.clone());
                 let save = out.is_some() || result.bytes.is_some() || result.text.len() > MAX_TEXT;
                 let shown = if save {
-                    let folder = out.unwrap_or_else(|| Store::load().output_root());
-                    let path = cli::save_text(tool, spec, &opts, files.first().map(PathBuf::as_path), &result, &folder)?;
+                    let from = files.first().map(PathBuf::as_path);
+                    let folder = out.unwrap_or_else(|| {
+                        let store = Store::load();
+                        let name = cli::text_result_name(tool, spec, &opts, from, &result);
+                        store.destination_for(OutputKind::of(Path::new(&name)))
+                    });
+                    let path = cli::save_text(tool, spec, &opts, from, &result, &folder)?;
                     let size = path.metadata().map_or(0, |meta| meta.len());
                     format!("Saved {} to {}", format::size(size), path.display())
                 } else {

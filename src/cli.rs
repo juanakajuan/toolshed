@@ -14,7 +14,7 @@ use crate::catalog::{self, Category, Kind, Tool};
 use crate::format;
 use crate::jobs::{self, BatchSpec, Cancel, Event};
 use crate::options::{Control, Group, Opt, Opts};
-use crate::store::Store;
+use crate::store::{Destinations, Store};
 use crate::tools::text::{Files, Live, TextIn, TextOut, TextSpec, Tone};
 
 pub const HELP: &str = "\
@@ -112,7 +112,7 @@ pub struct Batch {
     pub stopped: bool,
 }
 
-/// Runs a file tool. Results go to `out`, or to a new dated folder like in the app.
+/// Runs a file tool. Results go to `out`, or to the folders from the settings like in the app.
 pub fn run_batch(
     tool: &Tool,
     spec: &'static BatchSpec,
@@ -137,17 +137,18 @@ pub fn run_batch(
         usage!("There are no files in there that {} works with. It takes: {}", tool.id, spec.accepts.join(", "));
     }
     // Results are made next to where they go, then moved in under names that are free.
-    let staging = match out {
+    let (_staging, destinations) = match out {
         Some(out) => {
             std::fs::create_dir_all(out).with_context(|| format!("could not create {}", out.display()))?;
-            Some(tempfile::Builder::new().prefix(".toolshed-").tempdir_in(out).with_context(|| format!("could not write to {}", out.display()))?)
+            let staging = tempfile::Builder::new().prefix(".toolshed-").tempdir_in(out).with_context(|| format!("could not write to {}", out.display()))?;
+            let destinations = Destinations::flat(staging.path().to_path_buf());
+            (Some(staging), destinations)
         }
-        None => None,
+        None => (None, Store::load().destinations()),
     };
-    let root = staging.as_ref().map_or_else(|| Store::load().output_root(), |dir| dir.path().to_path_buf());
     let combined = (spec.combine)(&opts);
     let names: Vec<String> = if combined { vec![format::count(files.len(), "file")] } else { files.iter().map(|file| format::file_name(file)).collect() };
-    let run = jobs::start(tool.name, spec, files, opts, &root)?;
+    let run = jobs::start(tool.name, spec, files, opts, &destinations)?;
     on_start(run.cancel.clone());
     let mut batch = Batch::default();
     while let Ok(event) = run.events.recv_blocking() {
@@ -194,10 +195,9 @@ pub fn run_text(tool: &Tool, spec: &'static TextSpec, text: &str, files: &[PathB
     (spec.run)(&TextIn { text, files, history: &[], live }, opts)
 }
 
-/// Saves a text result in `out` under a name that is free.
-pub fn save_text(tool: &Tool, spec: &TextSpec, opts: &Opts, from: Option<&Path>, result: &TextOut, out: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(out).with_context(|| format!("could not create {}", out.display()))?;
-    let name = result.name.clone().unwrap_or_else(|| {
+/// The file name a text result is saved under.
+pub fn text_result_name(tool: &Tool, spec: &TextSpec, opts: &Opts, from: Option<&Path>, result: &TextOut) -> String {
+    result.name.clone().unwrap_or_else(|| {
         let ext = match (spec.ext)(opts) {
             "bin" if result.bytes.is_none() => "txt",
             ext => ext,
@@ -205,7 +205,13 @@ pub fn save_text(tool: &Tool, spec: &TextSpec, opts: &Opts, from: Option<&Path>,
         let title = tool.name.replace(" ↔ ", " to ");
         let stem = from.and_then(Path::file_stem).map(|stem| format!("{} ({title})", stem.to_string_lossy()));
         format!("{}.{ext}", stem.unwrap_or(title))
-    });
+    })
+}
+
+/// Saves a text result in `out` under a name that is free.
+pub fn save_text(tool: &Tool, spec: &TextSpec, opts: &Opts, from: Option<&Path>, result: &TextOut, out: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(out).with_context(|| format!("could not create {}", out.display()))?;
+    let name = text_result_name(tool, spec, opts, from, result);
     let path = jobs::free_path(out, &name);
     let bytes = result.bytes.as_deref().unwrap_or(result.text.as_bytes());
     std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut file| file.write_all(bytes)).with_context(|| format!("could not save {}", path.display()))?;
@@ -313,7 +319,7 @@ fn help(tool: &Tool) -> String {
             text += &format!("      {}\n", group.note);
         }
     }
-    let place = if matches!(tool.kind, Kind::Batch(_)) { "a new folder in Downloads, or the one from Settings" } else { "printed" };
+    let place = if matches!(tool.kind, Kind::Batch(_)) { "the folders from Settings (Downloads by default)" } else { "printed" };
     text + &format!("  -o, --output-dir=DIR\n      Where results go (default: {place})\n  -q, --quiet\n      No progress\n  -h, --help\n")
 }
 

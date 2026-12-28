@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use crate::catalog::Tool;
 use crate::format;
 use crate::jobs::{self, Cancel, Event, missing_program};
-use crate::store::Store;
+use crate::store::{Destinations, Store};
 use crate::theme::theme;
 use crate::tools::capture::end_with_us;
 use crate::tools::speech::{DOCUMENTS, SPEAK, document_text, on_path};
@@ -125,11 +125,11 @@ impl SpeakView {
         // The engine names its result after its input.
         let inputs = folder.path().join("text");
         let input = inputs.join(format!("{}.txt", self.name.replace('/', "_")));
-        let root = if save { Store::get(cx).output_root() } else { folder.path().to_path_buf() };
+        let destinations = if save { Store::get(cx).destinations() } else { Destinations::flat(folder.path().to_path_buf()) };
         let run = std::fs::create_dir_all(&inputs)
             .and_then(|()| std::fs::write(&input, &text))
             .map_err(anyhow::Error::from)
-            .and_then(|()| jobs::start(self.tool.name, &SPEAK, vec![input], opts, &root));
+            .and_then(|()| jobs::start(self.tool.name, &SPEAK, vec![input], opts, &destinations));
         let run = match run {
             Ok(run) => run,
             Err(err) => return toast_error(format!("{err:#}"), cx),

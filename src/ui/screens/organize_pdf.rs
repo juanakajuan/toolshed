@@ -17,7 +17,7 @@ use crate::catalog::Tool;
 use crate::format;
 use crate::jobs::{Cancel, free_path, with_job};
 use crate::options::Opts;
-use crate::store::Store;
+use crate::store::{OutputKind, Store};
 use crate::theme::{Theme, theme};
 use crate::tools::pdf_edit::{self, Pick};
 use crate::ui::home::{empty_state, tool_page};
@@ -368,7 +368,7 @@ impl OrganizeView {
         let stem = self.sources[first.source].path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let name = format!("{stem} {}.pdf", if only_selected { "pages" } else { "organized" });
         let docs: Vec<Arc<Document>> = self.sources.iter().map(|source| source.doc.clone()).collect();
-        let (root, cancel, steps) = (Store::get(cx).output_root(), Arc::new(Cancel::default()), self.undo.len());
+        let (root, cancel, steps) = (Store::get(cx).destination_for(OutputKind::Documents), Arc::new(Cancel::default()), self.undo.len());
         self.busy = Some(cancel.clone());
         let saved = cx.background_spawn(async move {
             with_job(&[], &Opts::default(), &cancel, &|_| {}, &root, |job| -> Result<PathBuf> {
