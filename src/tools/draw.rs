@@ -689,7 +689,7 @@ pub fn png(image: &RgbaImage) -> Result<Vec<u8>> {
 pub fn magick_read(job: &Job, input: &Path) -> Result<Command> {
     let mut first = input.as_os_str().to_owned();
     first.push("[0]");
-    let space = job.exec(Command::new("magick").arg("identify").args(["-format", "%[colorspace]\n"]).arg(&first))?;
+    let space = job.exec(Command::new("magick").arg("identify").args(["-ping", "-format", "%[colorspace]\n"]).arg(&first))?;
     let mut cmd = Command::new("magick");
     cmd.arg(&first).arg("-auto-orient");
     if space.trim() != "sRGB" {
