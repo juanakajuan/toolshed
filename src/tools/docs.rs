@@ -1,6 +1,6 @@
 //! PDF, document, text recognition and archive tools.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -57,13 +57,81 @@ pub(super) fn load(path: &Path) -> Result<Document> {
 
 /// Writes a copy of the document with only these pages.
 fn keep_pages(doc: &Document, keep: &BTreeSet<u32>, path: &Path) -> Result<()> {
-    let mut copy = doc.clone();
-    let drop: Vec<u32> = copy.get_pages().into_keys().filter(|page| !keep.contains(page)).collect();
-    copy.delete_pages(&drop);
-    copy.prune_objects();
+    let mut copy = with_pages(doc, keep);
     copy.compress();
     copy.save(path)?;
     Ok(())
+}
+
+/// Copies only what the kept pages lead to. Copying everything and then deleting pages takes
+/// minutes to split a long document, since lopdf walks all objects again for each deleted page.
+fn with_pages(doc: &Document, keep: &BTreeSet<u32>) -> Document {
+    let (kept, dropped): (Vec<_>, Vec<_>) = doc.get_pages().into_iter().partition(|(number, _)| keep.contains(number));
+    let mut dropped: HashSet<ObjectId> = dropped.into_iter().map(|(_, id)| id).collect();
+    for (_, id) in &kept {
+        dropped.remove(id);
+    }
+    // How many pages each part of the page tree loses.
+    let mut fewer: HashMap<ObjectId, i64> = HashMap::new();
+    let parent = |id: &ObjectId| doc.get_dictionary(*id).ok()?.get(b"Parent").and_then(Object::as_reference).ok();
+    for page in &dropped {
+        // Damaged files can link in circles.
+        for id in std::iter::successors(parent(page), parent).take(100) {
+            *fewer.entry(id).or_default() += 1;
+        }
+    }
+
+    let mut copy = Document::with_version(&doc.version);
+    copy.binary_mark = doc.binary_mark.clone();
+    copy.reference_table.cross_reference_type = doc.reference_table.cross_reference_type;
+    copy.max_id = doc.max_id;
+    let mut found = Vec::new();
+    let mut trailer = Object::Dictionary(doc.trailer.clone());
+    unlink(&mut trailer, &dropped, &mut found);
+    if let Object::Dictionary(trailer) = trailer {
+        copy.trailer = trailer;
+    }
+    while let Some(id) = found.pop() {
+        if copy.objects.contains_key(&id) {
+            continue;
+        }
+        let Some(object) = doc.objects.get(&id) else { continue };
+        let mut object = object.clone();
+        unlink(&mut object, &dropped, &mut found);
+        if let Some(by) = fewer.get(&id)
+            && let Ok(node) = object.as_dict_mut()
+            && let Ok(count) = node.get(b"Count").and_then(Object::as_i64)
+        {
+            node.set("Count", count - by);
+        }
+        copy.objects.insert(id, object);
+    }
+    copy
+}
+
+/// Removes links to dropped pages and notes all other links.
+fn unlink(object: &mut Object, dropped: &HashSet<ObjectId>, found: &mut Vec<ObjectId>) {
+    let gone = |item: &Object| item.as_reference().is_ok_and(|id| dropped.contains(&id));
+    let dict = match object {
+        Object::Reference(id) => {
+            if !dropped.contains(id) {
+                found.push(*id);
+            }
+            return;
+        }
+        Object::Array(items) => {
+            items.retain(|item| !gone(item));
+            return items.iter_mut().for_each(|item| unlink(item, dropped, found));
+        }
+        Object::Dictionary(dict) => dict,
+        Object::Stream(stream) => &mut stream.dict,
+        _ => return,
+    };
+    let keys: Vec<Vec<u8>> = dict.iter().filter(|(_, item)| gone(item)).map(|(key, _)| key.clone()).collect();
+    for key in keys {
+        dict.remove(&key);
+    }
+    dict.iter_mut().for_each(|(_, item)| unlink(item, dropped, found));
 }
 
 fn pdf(job: &Job, path: PathBuf, suffix: &str) -> Vec<Output> {
@@ -935,6 +1003,34 @@ mod tests {
         let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
         doc.trailer.set("Root", catalog);
         doc
+    }
+
+    #[test]
+    fn keeping_pages_matches_deleting_the_others() {
+        // Two levels of pages, a link to a page that goes, and bookmarks.
+        let mut doc = sample(6);
+        let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+        let root = doc.get_dictionary(pages[0]).unwrap().get(b"Parent").unwrap().as_reference().unwrap();
+        let branch = doc.add_object(dictionary! { "Type" => "Pages", "Parent" => root, "Count" => 3, "Kids" => pages[3..].iter().map(|id| Object::Reference(*id)).collect::<Vec<_>>() });
+        for page in &pages[3..] {
+            doc.get_dictionary_mut(*page).unwrap().set("Parent", branch);
+        }
+        let mut kids: Vec<Object> = pages[..3].iter().map(|id| Object::Reference(*id)).collect();
+        kids.push(branch.into());
+        doc.get_dictionary_mut(root).unwrap().set("Kids", kids);
+        let link = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Link", "Dest" => vec![pages[5].into(), "Fit".into()] });
+        doc.get_dictionary_mut(pages[0]).unwrap().set("Annots", vec![link.into()]);
+        set_outline(&mut doc, &[Entry { title: "Here".into(), page: 0, children: vec![] }, Entry { title: "Gone".into(), page: 5, children: vec![] }]).unwrap();
+
+        for keep in [vec![1], vec![4], vec![2, 5], vec![1, 2, 3, 4, 5, 6]] {
+            let mut slow = doc.clone();
+            slow.delete_pages(&(1..=6).filter(|page| !keep.contains(page)).collect::<Vec<_>>());
+            slow.prune_objects();
+            let fast = with_pages(&doc, &keep.iter().copied().collect());
+            assert_eq!(fast.objects, slow.objects, "{keep:?}");
+            assert_eq!(fast.trailer, slow.trailer, "{keep:?}");
+            assert_eq!(fast.get_pages().len(), keep.len());
+        }
     }
 
     #[test]
