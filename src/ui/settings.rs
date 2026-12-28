@@ -149,6 +149,7 @@ impl Shell {
             .text_size(px(13.))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.close_settings();
+                cx.stop_propagation();
                 cx.notify();
             }))
             .child(title(tr("Settings"), 17.))
