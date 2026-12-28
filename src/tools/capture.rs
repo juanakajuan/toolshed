@@ -19,6 +19,7 @@ use futures_lite::future::{block_on, or};
 use image::{RgbImage, imageops};
 use rustix::process::{Pid, Signal, kill_process, set_parent_process_death_signal};
 
+use super::docs::tesseract;
 use super::media::{ffmpeg, length};
 use super::speech::on_path;
 use crate::format;
@@ -207,7 +208,7 @@ pub fn read_picture(path: &Path, languages: &str) -> Result<String> {
     // Screen text is small for the recognizer, which expects print at 300 dpi.
     run(Command::new("magick").arg(path).args(["-alpha", "remove", "-colorspace", "Gray", "-resize", "300%"]).arg(&big))?;
     // The person picked one block of text (6). Left to itself, it splits lists and code into columns.
-    let text = run(Command::new("tesseract").arg(&big).arg("stdout").args(["-l", languages, "--dpi", "288", "--psm", "6"]))?;
+    let text = run(tesseract(2).arg(&big).arg("stdout").args(["-l", languages, "--dpi", "288", "--psm", "6"]))?;
     Ok(String::from_utf8_lossy(&text).replace('\u{c}', "").trim().to_string())
 }
 

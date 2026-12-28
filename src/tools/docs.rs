@@ -633,6 +633,35 @@ pub static REMOVE_PASSWORD: BatchSpec = BatchSpec {
 const LANGUAGES: &[Opt] = &[Opt::text("lang", "Language", "eng", "eng")];
 pub(super) const LANGUAGE_NOTE: &str = "Three-letter codes, joined with + for several, like eng+deu. Each needs its tesseract-data package.";
 
+/// By default Tesseract starts four threads, which mostly wait for each other. For one page, two are nearly as fast
+/// and take a third less CPU time.
+pub(super) fn tesseract(threads: usize) -> Command {
+    let mut cmd = Command::new("tesseract");
+    cmd.env("OMP_THREAD_LIMIT", threads.to_string());
+    cmd
+}
+
+/// Reads pages side by side with one thread each, which takes less time and work than one after the other with more.
+fn read_pages<T: Send>(job: &Job, pages: &[PathBuf], read: impl Fn(usize, &Path, Command) -> Result<T> + Sync) -> Result<Vec<T>> {
+    const AT_ONCE: usize = 4;
+    if let [page] = pages {
+        return Ok(vec![read(0, page, tesseract(2))?]);
+    }
+    let mut done = Vec::with_capacity(pages.len());
+    for (i, group) in pages.chunks(AT_ONCE).enumerate() {
+        let results: Vec<Result<T>> = std::thread::scope(|scope| {
+            let read = &read;
+            let running: Vec<_> = group.iter().enumerate().map(|(j, page)| scope.spawn(move || read(i * AT_ONCE + j, page, tesseract(1)))).collect();
+            running.into_iter().map(|page| page.join().expect("reading a page does not panic")).collect()
+        });
+        for result in results {
+            done.push(result?);
+        }
+        job.progress(done.len() as f32 / pages.len() as f32);
+    }
+    Ok(done)
+}
+
 pub(super) fn check_language(job: &Job) -> Result<()> {
     let installed = job.exec(Command::new("tesseract").arg("--list-langs"))?;
     let have: Vec<&str> = installed.lines().map(str::trim).collect();
@@ -662,17 +691,15 @@ pub static SEARCHABLE_PDF: BatchSpec = BatchSpec {
         check_language(job)?;
         load(&job.input().safe)?;
         let pages = page_images(job)?;
-        let mut parts = Vec::new();
-        for (i, page) in pages.iter().enumerate() {
+        let parts = read_pages(job, &pages, |i, page, mut tesseract| {
             let base = job.work(&format!("text{i}"));
-            job.exec(Command::new("tesseract").arg(page).arg(&base).args(["-l", job.opts.get("lang"), "--dpi", "300", "pdf"]))?;
+            job.exec(tesseract.arg(page).arg(&base).args(["-l", job.opts.get("lang"), "--dpi", "300", "pdf"]))?;
             let part = base.with_extension("pdf");
             if !part.exists() {
                 bail!("Tesseract made no PDF. Its data folder may be missing the “pdf” config");
             }
-            parts.push(part);
-            job.progress((i + 1) as f32 / pages.len() as f32);
-        }
+            Ok(part)
+        })?;
         let out = job.work("out.pdf");
         unite(job, &parts, &out)?;
         Ok(pdf(job, out, " searchable"))
@@ -709,12 +736,8 @@ pub static EXTRACT_TEXT: BatchSpec = BatchSpec {
                 job.exec(Command::new("magick").arg(&job.input().safe).arg("-auto-orient").arg(&page))?;
                 vec![page]
             };
-            text.clear();
-            for (i, page) in pages.iter().enumerate() {
-                text += &job.exec(Command::new("tesseract").arg(page).arg("stdout").args(["-l", job.opts.get("lang")]))?;
-                text.push('\n');
-                job.progress((i + 1) as f32 / pages.len() as f32);
-            }
+            let read = read_pages(job, &pages, |_, page, mut tesseract| job.exec(tesseract.arg(page).arg("stdout").args(["-l", job.opts.get("lang")])))?;
+            text = read.iter().map(|page| format!("{page}\n")).collect();
         }
         if text.trim().is_empty() {
             bail!("No text found");
