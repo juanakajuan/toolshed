@@ -31,6 +31,23 @@ pub struct Store {
     pub favorites: Vec<String>,
     pub recent: Vec<String>,
     pub saved: BTreeMap<NaiveDate, Saved>,
+    /// Turned off by the user: typed text is not kept between runs.
+    pub forget_text: bool,
+    /// Keeps running with a tray icon after the window closes.
+    pub background: bool,
+    /// Asks the desktop for a global shortcut for the quick launcher.
+    pub shortcut: bool,
+    pub language: Language,
+    /// The language model picked last.
+    pub model: String,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    System,
+    English,
+    Spanish,
 }
 
 impl Global for Store {}

@@ -7,3 +7,9 @@ Icon=toolshed
 Categories=Utility;
 Keywords=convert;compress;pdf;video;rename;qr;json;
 StartupWMClass=toolshed
+Actions=quick;
+
+[Desktop Action quick]
+Name=Quick Launcher
+Name[es]=Lanzador rápido
+Exec=toolshed --quick

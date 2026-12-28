@@ -12,6 +12,7 @@ use gpui::{
 use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::i18n::Label;
 use crate::theme::{MONO, Theme, UI, theme};
 
 actions!(
@@ -116,12 +117,12 @@ impl Focusable for Editor {
 }
 
 impl Editor {
-    pub fn new(mode: Mode, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+    pub fn new(mode: Mode, placeholder: impl Label, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             mode,
             text: SharedString::default(),
-            placeholder: placeholder.into(),
+            placeholder: placeholder.label(),
             mono: false,
             json: false,
             marks: Vec::new(),

@@ -191,6 +191,11 @@ pub fn draw(tool: &Tool, tight: bool, t: &Theme) -> Div {
             .child(div().px(px(8.)).py(px(4.)).rounded(px(7.)).border_2().border_color(gpui::rgb(0xf7c53b)).child(wave(4, 14, 44., t.red)))
             .child(wave(1, 6, 44., t.text_faint.opacity(0.5))),
         Art::Rename => rename(t, false, tight),
+        Art::CutOut => {
+            let side = if tight { 68. } else { 92. };
+            let picture = |name: &str| img(SharedString::from(format!("art/cutout-{name}.svg"))).size(px(side));
+            row(12.).child(picture("from")).child(arrow(t)).child(picture("to"))
+        }
         Art::Photo(label) => div().relative().child(scene("sea", 128., 78.)).child(div().absolute().bottom(px(-7.)).right(px(-9.)).child(chip(label, false, t))),
         Art::Code(lines) => panel(t).px(px(13.)).py(px(10.)).font_family(MONO).text_size(px(10.5)).line_height(px(16.)).children(
             lines.iter().map(|(line, on)| div().whitespace_nowrap().text_color(if *on { t.green } else { t.text_soft }).child(*line)),

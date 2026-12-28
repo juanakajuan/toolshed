@@ -5,9 +5,18 @@ use gpui::{Context, FontWeight, IntoElement, Task, Window, div, prelude::*, px, 
 use crate::catalog::Tool;
 use crate::format::{self, file_name, tilde};
 use crate::theme::{Theme, theme};
+use crate::tools::system::clear::{self, Clear};
+use crate::tools::system::rows::Plan;
 use crate::tools::system::{self, Disk, Hog, Item};
 use crate::ui::home::{empty_state, tool_page};
-use crate::ui::widgets::{GAP, SIDEBAR, bar, button, card, figure, heading, icon, pill, segments, small, soft_card, tile, toast_error};
+use crate::ui::screens::rows::plan_card;
+use crate::ui::widgets::{GAP, Look, SIDEBAR, bar, button, card, figure, heading, icon, pill, segments, small, soft_card, tile, toast, toast_error};
+
+#[derive(Clone, PartialEq)]
+enum Chore {
+    Clear(Clear),
+    Trash(PathBuf),
+}
 
 pub struct StorageView {
     tool: &'static Tool,
@@ -18,6 +27,11 @@ pub struct StorageView {
     disk: Option<Disk>,
     exploring_work: Option<Task<()>>,
     hogs_work: Option<Task<()>>,
+    /// Waiting for a yes.
+    asking: Option<Chore>,
+    plan: Option<Plan>,
+    planned: Option<Clear>,
+    doing: Option<(Chore, Task<()>)>,
 }
 
 impl StorageView {
@@ -31,6 +45,10 @@ impl StorageView {
             disk: None,
             exploring_work: None,
             hogs_work: None,
+            asking: None,
+            plan: None,
+            planned: None,
+            doing: None,
         };
         view.measure(cx);
         view
@@ -52,6 +70,7 @@ impl StorageView {
 
     fn explore(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.exploring = true;
+        self.asking = None;
         self.folder = folder.clone();
         self.items.clear();
         let job = cx.background_spawn(async move { system::explore(&folder) });
@@ -69,10 +88,119 @@ impl StorageView {
         cx.notify();
     }
 
+    /// Shows the list to pick from for places that have one.
+    fn ask(&mut self, chore: Chore, cx: &mut Context<Self>) {
+        if self.doing.is_some() {
+            return;
+        }
+        let Chore::Clear(what) = chore else {
+            self.asking = Some(chore);
+            return cx.notify();
+        };
+        if what.question().is_some() {
+            self.asking = Some(chore);
+            return cx.notify();
+        }
+        let job = cx.background_spawn(async move { clear::plan(what) });
+        let task = cx.spawn(async move |this, cx| {
+            let plan = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.doing = None;
+                match plan {
+                    Ok(plan) => (this.plan, this.planned) = (Some(plan), Some(what)),
+                    Err(err) => toast_error(format!("{err:#}"), cx),
+                }
+                cx.notify();
+            });
+        });
+        self.doing = Some((chore, task));
+        cx.notify();
+    }
+
+    fn go(&mut self, chore: Chore, chosen: Vec<String>, cx: &mut Context<Self>) {
+        self.asking = None;
+        let home = dirs::home_dir().unwrap_or_else(|| "/".into());
+        let job = cx.background_spawn({
+            let chore = chore.clone();
+            async move {
+                let before = system::disk(&home).map(|disk| disk.free).unwrap_or_default();
+                let done = match &chore {
+                    Chore::Clear(what) => clear::clear(*what, &chosen),
+                    Chore::Trash(path) => clear::to_trash(path),
+                };
+                let after = system::disk(&home).map(|disk| disk.free).unwrap_or_default();
+                done.map(|()| after.saturating_sub(before))
+            }
+        });
+        let task = cx.spawn({
+            let chore = chore.clone();
+            async move |this, cx| {
+                let done = job.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.doing = None;
+                    match (&chore, done) {
+                        (Chore::Trash(path), Ok(_)) => {
+                            this.items.retain(|item| item.path != *path);
+                            toast(format!("{} moved to the Trash. Empty the Trash to free the space.", file_name(path)), None, cx);
+                        }
+                        (Chore::Clear(Clear::OldDownloads), Ok(_)) => toast("Moved to the Trash. Empty the Trash to free the space.", None, cx),
+                        // Other programs write to the disk too, so this is close and not exact.
+                        (_, Ok(freed)) if freed > 1_000_000 => toast(format!("About {} freed", format::size(freed)), None, cx),
+                        (_, Ok(_)) => toast("Done. There was little to remove.", None, cx),
+                        (_, Err(err)) => toast_error(format!("{err:#}"), cx),
+                    }
+                    this.measure(cx);
+                });
+            }
+        });
+        self.doing = Some((chore, task));
+        cx.notify();
+    }
+
+    /// The buttons at the end of a row: what can be done, or the answer to a question.
+    fn chore_buttons(&self, chore: &Chore, open: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let row = div().flex().flex_none().gap(px(8.));
+        if self.doing.as_ref().is_some_and(|(doing, _)| doing == chore) {
+            return row.child(small("Working…", theme(cx).text_soft));
+        }
+        let (go, ask) = (chore.clone(), chore.clone());
+        if self.asking.as_ref() == Some(chore) {
+            let yes = match chore {
+                Chore::Clear(what) => what.label().trim_end_matches('…'),
+                Chore::Trash(_) => "Move to Trash",
+            };
+            return row
+                .child(button("no", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.asking = None;
+                    cx.notify();
+                })))
+                .child(button("yes", yes).look(Look::Danger).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.go(go.clone(), Vec::new(), cx);
+                })));
+        }
+        if !open {
+            return row;
+        }
+        let made = match chore {
+            Chore::Clear(what) => button("clear", what.label()),
+            Chore::Trash(_) => button("trash", "").icon("trash-2"),
+        };
+        row.child(made.disabled(self.doing.is_some()).on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.ask(ask.clone(), cx);
+        })))
+    }
+
     fn hog_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let last = self.hogs.len().saturating_sub(1);
         div().id("hogs").size_full().overflow_y_scroll().px(px(16.)).py(px(4.)).children(self.hogs.iter().enumerate().map(|(i, hog)| {
             let path = hog.path.clone();
+            let chore = hog.clear.map(Chore::Clear);
+            let question = chore.as_ref().filter(|chore| self.asking.as_ref() == Some(*chore)).and(hog.clear).and_then(Clear::question);
+            // There is nothing to clear in an empty place.
+            let buttons = chore.map(|chore| self.chore_buttons(&chore, hog.size > 0 || !hog.complete, cx));
             div()
                 .id(i)
                 .h(px(54.))
@@ -95,13 +223,14 @@ impl StorageView {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .child(div().text_size(px(13.5)).line_height(px(17.)).font_weight(FontWeight::SEMIBOLD).child(hog.name))
-                                .child(small(hog.note, t.text_soft).truncate().pt(px(1.))),
+                                .child(small(question.unwrap_or(hog.note), if question.is_some() { t.orange } else { t.text_soft }).truncate().pt(px(1.))),
                         )
                         // A total that misses folders would look like good news, so say so.
                         .when(!hog.complete, |d| d.child(pill("Needs access", t.orange.opacity(0.16), t.orange)))
                         .when(hog.complete || hog.size > 100_000, |d| {
                             d.child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(format!("{}{}", if hog.complete { "" } else { "at least " }, format::size(hog.size))))
                         })
+                        .children(buttons)
                         .child(icon("chevron-right", 14., t.text_faint)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.explore(path.clone(), cx)))
@@ -151,6 +280,9 @@ impl StorageView {
                             let item = &this.items[ix];
                             let hover = t.group;
                             let (path, is_dir) = (item.path.clone(), item.is_dir);
+                            let chore = Chore::Trash(path.clone());
+                            let asking = this.asking.as_ref() == Some(&chore);
+                            let buttons = clear::can_trash(&path).then(|| this.chore_buttons(&chore, true, cx));
                             div()
                                 .id(ix)
                                 .h(px(38.))
@@ -164,8 +296,9 @@ impl StorageView {
                                 .when(is_dir, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
                                 .child(icon(if is_dir { "folder" } else { "file" }, 16., if is_dir { t.accent_text } else { t.text_soft }))
                                 .child(div().flex_1().min_w(px(0.)).child(div().truncate().child(file_name(&item.path))))
-                                .child(div().w(px(180.)).flex_none().child(bar(item.size as f32 / largest as f32, t.accent, t.inset)))
+                                .map(|d| if asking { d.child(small("Move this to the Trash?", t.orange)) } else { d.child(div().w(px(180.)).flex_none().child(bar(item.size as f32 / largest as f32, t.accent, t.inset))) })
                                 .child(div().w(px(76.)).flex_none().text_right().font_weight(FontWeight::SEMIBOLD).child(format::size(item.size)))
+                                .child(div().min_w(px(40.)).flex_none().flex().justify_end().children(buttons))
                                 .child(div().w(px(14.)).flex_none().when(is_dir, |d| d.child(icon("chevron-right", 14., t.text_faint))))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if is_dir {
@@ -190,12 +323,15 @@ impl Render for StorageView {
                 if choice == "Explore" && this.items.is_empty() && this.exploring_work.is_none() {
                     this.explore(this.folder.clone(), cx);
                 }
+                (this.asking, this.plan) = (None, None);
                 this.exploring = choice == "Explore";
                 cx.notify();
             })
         });
         let measuring = self.hogs_work.is_some();
-        let list = card(&t).flex_1().min_w(px(0.)).overflow_hidden().child(if self.exploring {
+        let list = card(&t).flex_1().min_w(px(0.)).overflow_hidden().child(if let Some(plan) = &self.plan {
+            plan_card(plan, &t, |this: &mut Self| &mut this.plan, |this, plan, cx| if let Some(what) = this.planned.take() { this.go(Chore::Clear(what), plan.chosen(), cx) }, cx)
+        } else if self.exploring {
             self.explorer(&t, cx).into_any_element()
         } else if self.hogs.is_empty() {
             div().size_full().flex().items_center().justify_center().child(empty_state("hard-drive", "Measuring…", "Checking the places that usually fill a disk.", &t)).into_any_element()
@@ -218,7 +354,7 @@ impl Render for StorageView {
                 .child(div().pt(px(11.)).pb(px(6.)).flex().gap(px(26.)).child(legend("Used", t.accent, used)).child(legend("Free", t.text_faint, disk.free)))
         });
         let about = card(&t).flex_1().p(px(17.)).child(heading("Clearing space")).child(
-            small("Toolshed only measures. Click a row to look inside, then open the folder to remove things yourself. Where a command does it better, the row says which.", t.text_soft).line_height(px(17.)).pt(px(5.)),
+            small("Click a row to look inside. In your home folder, the trash button moves a file or folder to the Trash, and you can put it back. Emptying the Trash and clearing caches deletes for good, so both ask first. System places are only trimmed with the system’s own tools, which ask for your password. Docker and Podman are left to you, since they can hold data you need.", t.text_soft).line_height(px(17.)).pt(px(5.)),
         );
         let (number, unit) = format::size_parts(self.hogs.iter().map(|hog| hog.size).sum());
         let found = soft_card(&t)

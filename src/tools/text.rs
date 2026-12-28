@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::ops::Range;
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -35,23 +37,85 @@ pub struct TextOut {
     /// What to save when the result isn't text.
     pub bytes: Option<Vec<u8>>,
     pub json: bool,
+    /// What to call the saved file, when it follows from the input.
+    pub name: Option<String>,
+    /// Whether a check the user asked for came out negative, such as a hash that doesn't match.
+    pub failed: bool,
 }
 
 pub struct TextIn<'a> {
     pub text: &'a str,
-    pub file: Option<&'a Path>,
+    pub files: &'a [PathBuf],
+    /// Earlier questions and answers, for tools that ask.
+    pub history: &'a [(String, String)],
+    pub live: &'a Live,
+}
+
+/// A run while it goes on: what to show meanwhile, and whether to stop.
+#[derive(Default)]
+pub struct Live {
+    stopped: AtomicBool,
+    shown: Mutex<(String, String)>,
+}
+
+impl Live {
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.stopped.load(Ordering::SeqCst) { bail!("Stopped") } else { Ok(()) }
+    }
+
+    /// `status` says what is going on. `text` is the result so far.
+    pub fn show(&self, status: impl Into<String>, text: impl Into<String>) {
+        *self.shown.lock().unwrap() = (status.into(), text.into());
+    }
+
+    pub fn shown(&self) -> (String, String) {
+        self.shown.lock().unwrap().clone()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Files {
+    /// A file's text goes into the input, as if it was pasted.
+    AsText,
+    /// The tool reads the file itself, so it can be big or binary.
+    One,
+    /// Like `One`, with any number of files in one run.
+    Many,
 }
 
 pub struct TextSpec {
     /// The hint in the empty input. `None` for tools that only generate.
     pub input: Option<&'static str>,
-    /// Whether files are read by the tool itself, so they can be big or binary.
-    pub reads_files: bool,
+    pub files: Files,
     /// Whether the tool has something to show before anything is typed.
     pub works_empty: bool,
+    /// The button of a tool that only runs when asked, such as "Summarize".
+    pub verb: Option<&'static str>,
+    /// The hint of the question field, for tools that have one. The question is the "question" option.
+    pub ask: Option<&'static str>,
+    /// Whether what is typed is a secret, so it is never kept.
+    pub private: bool,
     pub ext: fn(&Opts) -> &'static str,
     pub groups: &'static [Group],
     pub run: fn(&TextIn, &Opts) -> Result<TextOut>,
+}
+
+impl TextSpec {
+    pub const BASE: Self = Self {
+        input: None,
+        works_empty: false,
+        files: Files::AsText,
+        verb: None,
+        ask: None,
+        private: false,
+        ext: txt,
+        groups: &[],
+        run: |_, _| Ok(TextOut::default()),
+    };
 }
 
 fn txt(_: &Opts) -> &'static str {
@@ -105,8 +169,6 @@ fn parse_json(text: &str) -> Result<Value> {
 
 pub static JSON: TextSpec = TextSpec {
     input: Some("Paste JSON or drop a .json file"),
-    reads_files: false,
-    works_empty: false,
     ext: |_| "json",
     groups: &[Group {
         title: "",
@@ -123,52 +185,102 @@ pub static JSON: TextSpec = TextSpec {
         }
         Ok(TextOut { json: true, ..good(pretty(&value, opts.get("indent"))?, "Valid JSON")? })
     },
+    ..TextSpec::BASE
 };
 
 // Base64
 
+/// The bytes a codec works on: a file, or what is typed.
+fn small_input(input: &TextIn) -> Result<Vec<u8>> {
+    match input.files.first() {
+        Some(path) => {
+            if path.metadata()?.len() > 20_000_000 {
+                bail!("This file is larger than 20 MB");
+            }
+            Ok(std::fs::read(path)?)
+        }
+        None => Ok(input.text.as_bytes().to_vec()),
+    }
+}
+
+/// Reads digits of a base that packs whole into bytes: 1 bit each for binary, 4 for hex.
+fn read_digits(text: &str, radix: u32, name: &str) -> Result<Vec<u8>> {
+    let per_byte = if radix == 16 { 2 } else { 8 };
+    let mut digits = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';' | '-' | '_')).filter(|word| !word.is_empty()) {
+        let bare = match (radix, word.get(..2)) {
+            (16, Some("0x" | "0X" | "\\x")) | (2, Some("0b" | "0B")) => &word[2..],
+            _ => word,
+        };
+        for c in bare.chars() {
+            digits.push(c.to_digit(radix).with_context(|| format!("Not valid {name}: “{c}” isn’t a {name} digit"))? as u8);
+        }
+    }
+    if digits.len() % per_byte != 0 {
+        bail!("Not valid {name}: {} digits don’t make whole bytes. Each byte needs {per_byte}", digits.len());
+    }
+    Ok(digits.chunks(per_byte).map(|byte| byte.iter().fold(0u32, |value, digit| value * radix + u32::from(*digit)) as u8).collect())
+}
+
+fn read_base64(text: &str) -> Result<Vec<u8>> {
+    let mut text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if text.starts_with("data:")
+        && let Some((_, data)) = text.split_once(";base64,")
+    {
+        text = data.to_string();
+    }
+    let text = text.replace('-', "+").replace('_', "/");
+    let engine = GeneralPurpose::new(&alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+    engine.decode(text).map_err(|err| anyhow!("Not valid Base64: {err}"))
+}
+
+fn encoding_as_base64(o: &Opts) -> bool {
+    o.get("mode") == "Encode" && o.get("as") == "Base64"
+}
+
 pub static BASE64: TextSpec = TextSpec {
     input: Some("Type or paste text, or drop a file"),
-    reads_files: true,
-    works_empty: false,
+    files: Files::One,
+    private: true,
     ext: |o| if o.get("mode") == "Decode" { "bin" } else { "txt" },
     groups: &[Group {
         title: "",
         opts: &[
             Opt::seg("mode", "Mode", &["Encode", "Decode"], 0),
-            Opt::toggle("url", "URL-safe", false).when(|o| o.get("mode") == "Encode"),
-            Opt::menu("wrap", "Wrap lines", &["None", "64", "76"], 0).when(|o| o.get("mode") == "Encode"),
+            Opt::seg("as", "Encoding", &["Base64", "Hex", "Binary"], 0),
+            Opt::toggle("url", "URL-safe", false).when(encoding_as_base64),
+            Opt::menu("wrap", "Wrap lines", &["None", "64", "76"], 0).when(encoding_as_base64),
+            Opt::toggle("upper", "Uppercase", false).when(|o| o.get("mode") == "Encode" && o.get("as") == "Hex"),
+            Opt::toggle("spaces", "Space between bytes", true).when(|o| o.get("mode") == "Encode" && o.get("as") != "Base64"),
         ],
-        note: "Decoding accepts both alphabets, with or without padding. Files up to 20 MB.",
+        note: "Decoding accepts both Base64 alphabets, with or without padding, and hex with 0x, spaces or colons. Files up to 20 MB.",
     }],
     run: |input, opts| {
-        let bytes = match input.file {
-            Some(path) => {
-                if path.metadata()?.len() > 20_000_000 {
-                    bail!("This file is larger than 20 MB");
-                }
-                std::fs::read(path)?
-            }
-            None => input.text.as_bytes().to_vec(),
-        };
+        let bytes = small_input(input)?;
         if opts.get("mode") == "Encode" {
-            let engine = if opts.on("url") { &base64::prelude::BASE64_URL_SAFE_NO_PAD } else { &base64::prelude::BASE64_STANDARD as &GeneralPurpose };
-            let mut text = engine.encode(&bytes);
-            if let Ok(width) = opts.get("wrap").parse::<usize>() {
-                text = text.as_bytes().chunks(width).map(|line| std::str::from_utf8(line).expect("base64 is ASCII")).collect::<Vec<_>>().join("\n");
-            }
+            let gap = if opts.on("spaces") { " " } else { "" };
+            let text = match opts.get("as") {
+                "Hex" if opts.on("upper") => bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(gap),
+                "Hex" => bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(gap),
+                "Binary" => bytes.iter().map(|b| format!("{b:08b}")).collect::<Vec<_>>().join(gap),
+                _ => {
+                    let engine = if opts.on("url") { &base64::prelude::BASE64_URL_SAFE_NO_PAD } else { &base64::prelude::BASE64_STANDARD as &GeneralPurpose };
+                    let text = engine.encode(&bytes);
+                    match opts.get("wrap").parse::<usize>() {
+                        Ok(width) => text.as_bytes().chunks(width).map(|line| std::str::from_utf8(line).expect("base64 is ASCII")).collect::<Vec<_>>().join("\n"),
+                        Err(_) => text,
+                    }
+                }
+            };
             let badge = format!("{} characters", format::thousands(text.len() as u64));
             return info(text, badge);
         }
-        let mut text: String = String::from_utf8_lossy(&bytes).chars().filter(|c| !c.is_whitespace()).collect();
-        if text.starts_with("data:")
-            && let Some((_, data)) = text.split_once(";base64,")
-        {
-            text = data.to_string();
-        }
-        let text = text.replace('-', "+").replace('_', "/");
-        let engine = GeneralPurpose::new(&alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
-        let bytes = engine.decode(text).map_err(|err| anyhow!("Not valid Base64: {err}"))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let bytes = match opts.get("as") {
+            "Hex" => read_digits(&text, 16, "hex")?,
+            "Binary" => read_digits(&text, 2, "binary")?,
+            _ => read_base64(&text)?,
+        };
         let badge = format::size(bytes.len() as u64);
         match String::from_utf8(bytes) {
             Ok(text) => good(text, badge),
@@ -178,17 +290,46 @@ pub static BASE64: TextSpec = TextSpec {
             }),
         }
     },
+    ..TextSpec::BASE
 };
 
 // Hashes
 
+const HASHES: [&str; 5] = ["MD5", "SHA-1", "SHA-256", "SHA-384", "SHA-512"];
+
+/// Every hash of what `read` hands over, in the order of [`HASHES`].
+fn hashes(mut from: impl Read, live: &Live, on_read: &mut dyn FnMut(u64)) -> Result<[String; 5]> {
+    let (mut md5, mut sha1) = (md5::Md5::new(), sha1::Sha1::new());
+    let (mut sha256, mut sha384, mut sha512) = (sha2::Sha256::new(), sha2::Sha384::new(), sha2::Sha512::new());
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        live.check()?;
+        let n = from.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        let bytes = &buffer[..n];
+        md5.update(bytes);
+        sha1.update(bytes);
+        sha256.update(bytes);
+        sha384.update(bytes);
+        sha512.update(bytes);
+        on_read(n as u64);
+    }
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    Ok([hex(&md5.finalize()), hex(&sha1.finalize()), hex(&sha256.finalize()), hex(&sha384.finalize()), hex(&sha512.finalize())])
+}
+
 pub static HASH: TextSpec = TextSpec {
-    input: Some("Type or paste text, or drop a file of any size"),
-    reads_files: true,
-    works_empty: false,
-    ext: txt,
+    input: Some("Type or paste text, or drop files of any size"),
+    files: Files::Many,
+    private: true,
     groups: &[
-        Group { title: "", opts: &[Opt::toggle("upper", "Uppercase", false)], note: "" },
+        Group {
+            title: "",
+            opts: &[Opt::menu("kind", "Show", &["All", "MD5", "SHA-1", "SHA-256", "SHA-384", "SHA-512"], 0), Opt::toggle("upper", "Uppercase", false)],
+            note: "One kind for several files gives a list that sha256sum and its relatives can check.",
+        },
         Group {
             title: "Compare",
             opts: &[Opt::text("expected", "Expected", "", "Paste a hash")],
@@ -196,64 +337,61 @@ pub static HASH: TextSpec = TextSpec {
         },
     ],
     run: |input, opts| {
-        let mut md5 = md5::Md5::new();
-        let mut sha1 = sha1::Sha1::new();
-        let mut sha256 = sha2::Sha256::new();
-        let mut sha384 = sha2::Sha384::new();
-        let mut sha512 = sha2::Sha512::new();
-        let mut feed = |bytes: &[u8]| {
-            md5.update(bytes);
-            sha1.update(bytes);
-            sha256.update(bytes);
-            sha384.update(bytes);
-            sha512.update(bytes);
-        };
-        match input.file {
-            Some(path) => {
-                let mut file = std::fs::File::open(path)?;
-                let mut buffer = vec![0; 1 << 20];
-                loop {
-                    match file.read(&mut buffer)? {
-                        0 => break,
-                        n => feed(&buffer[..n]),
-                    }
-                }
-            }
-            None => feed(input.text.as_bytes()),
+        let mut found: Vec<(String, [String; 5])> = Vec::new();
+        if input.files.is_empty() {
+            found.push((String::new(), hashes(input.text.as_bytes(), input.live, &mut |_| {})?));
         }
-        let hex = |bytes: &[u8]| -> String {
-            bytes.iter().map(|b| if opts.on("upper") { format!("{b:02X}") } else { format!("{b:02x}") }).collect()
+        let total: u64 = input.files.iter().filter_map(|file| file.metadata().ok()).map(|meta| meta.len()).sum();
+        let mut done = 0;
+        for path in input.files {
+            let name = path.to_string_lossy().into_owned();
+            if path.is_dir() {
+                bail!("{} is a folder. This works with files", format::file_name(path));
+            }
+            let file = std::fs::File::open(path).with_context(|| format!("could not open {}", format::file_name(path)))?;
+            let hashed = hashes(file, input.live, &mut |n| {
+                done += n;
+                input.live.show(format!("{} of {}", format::size(done), format::size(total)), "");
+            });
+            found.push((name, hashed.with_context(|| format!("could not read {}", format::file_name(path)))?));
+        }
+        let show = |hash: &str| if opts.on("upper") { hash.to_uppercase() } else { hash.to_string() };
+        let text = match HASHES.iter().position(|kind| *kind == opts.get("kind")) {
+            Some(ix) if input.files.is_empty() => show(&found[0].1[ix]),
+            Some(ix) => found.iter().map(|(name, hashes)| format!("{}  {name}", show(&hashes[ix]))).collect::<Vec<_>>().join("\n"),
+            None => found
+                .iter()
+                .map(|(name, hashes)| {
+                    let lines: Vec<String> = HASHES.iter().zip(hashes).map(|(kind, hash)| format!("{kind}\n{}", show(hash))).collect();
+                    let title = if found.len() > 1 { format!("{}\n\n", format::file_name(std::path::Path::new(name))) } else { String::new() };
+                    title + &lines.join("\n\n")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n\n"),
         };
-        let hashes = [
-            ("MD5", hex(&md5.finalize())),
-            ("SHA-1", hex(&sha1.finalize())),
-            ("SHA-256", hex(&sha256.finalize())),
-            ("SHA-384", hex(&sha384.finalize())),
-            ("SHA-512", hex(&sha512.finalize())),
-        ];
-        let text = hashes.iter().map(|(name, hash)| format!("{name}\n{hash}")).collect::<Vec<_>>().join("\n\n");
         // Accepts `sha256:…` and `hash  filename`.
         let expected = opts.get("expected").trim();
         let expected = expected.split_whitespace().next().unwrap_or("").rsplit(':').next().unwrap_or("");
-        let badge = if expected.is_empty() {
-            None
-        } else {
-            Some(match hashes.iter().find(|(_, hash)| hash.eq_ignore_ascii_case(expected)) {
-                Some((name, _)) => (format!("Matches {name}"), Tone::Good),
-                None => ("No match".into(), Tone::Warn),
-            })
+        if expected.is_empty() {
+            let badge = (found.len() > 1).then(|| (format::count(found.len(), "file"), Tone::Info));
+            return Ok(TextOut { text, badge, ..Default::default() });
+        }
+        let hit = found.iter().find_map(|(name, hashes)| Some((name, hashes.iter().position(|hash| hash.eq_ignore_ascii_case(expected))?)));
+        let badge = match hit {
+            Some((name, ix)) if found.len() > 1 => (format!("{} matches {}", format::file_name(std::path::Path::new(name)), HASHES[ix]), Tone::Good),
+            Some((_, ix)) => (format!("Matches {}", HASHES[ix]), Tone::Good),
+            None => ("No match".into(), Tone::Warn),
         };
-        Ok(TextOut { text, badge, ..Default::default() })
+        Ok(TextOut { text, badge: Some(badge), failed: hit.is_none(), ..Default::default() })
     },
+    ..TextSpec::BASE
 };
 
 // UUID
 
 pub static UUID: TextSpec = TextSpec {
     input: Some("Paste a UUID to inspect it, or leave this empty to make new ones"),
-    reads_files: false,
     works_empty: true,
-    ext: txt,
     groups: &[Group {
         title: "",
         opts: &[
@@ -283,18 +421,47 @@ pub static UUID: TextSpec = TextSpec {
             .collect();
         info(ids.join("\n"), opts.get("version"))
     },
+    ..TextSpec::BASE
 };
 
 // JWT
 
+/// Whether the secret signed the token. `None` when no secret is given.
+fn check_signature(header: &Value, parts: &[&str], opts: &Opts) -> Result<Option<bool>> {
+    let secret = opts.get("secret");
+    if secret.is_empty() {
+        return Ok(None);
+    }
+    let key = if opts.on("base64") { read_base64(secret).context("The secret")? } else { secret.as_bytes().to_vec() };
+    let signature = base64::prelude::BASE64_URL_SAFE_NO_PAD.decode(parts[2].trim_end_matches('=')).context("The signature isn’t valid Base64")?;
+    let signed = format!("{}.{}", parts[0], parts[1]);
+    // `verify_slice` takes the same time wherever the first difference is.
+    macro_rules! verify {
+        ($hash:ty) => {{
+            let mut mac = <hmac::Hmac<$hash> as hmac::Mac>::new_from_slice(&key).expect("any key length works");
+            hmac::Mac::update(&mut mac, signed.as_bytes());
+            hmac::Mac::verify_slice(mac, &signature).is_ok()
+        }};
+    }
+    Ok(Some(match header["alg"].as_str().unwrap_or("none") {
+        "HS256" => verify!(sha2::Sha256),
+        "HS384" => verify!(sha2::Sha384),
+        "HS512" => verify!(sha2::Sha512),
+        "none" => bail!("This token isn’t signed, so there is no signature to check"),
+        other => bail!("{other} uses a public key, not a shared secret. Only HS256, HS384 and HS512 can be checked"),
+    }))
+}
+
 pub static JWT: TextSpec = TextSpec {
     input: Some("Paste a JSON Web Token"),
-    reads_files: false,
-    works_empty: false,
-    ext: txt,
-    groups: &[Group { title: "", opts: &[], note: "Decoded on this machine. The signature isn’t checked, so don’t trust a token just because it reads well." }],
-    run: |input, _| {
-        let token: String = input.text.trim().trim_start_matches("Bearer ").chars().filter(|c| !c.is_whitespace()).collect();
+    private: true,
+    groups: &[Group {
+        title: "Signature",
+        opts: &[Opt::text("secret", "Secret", "", "Not checked"), Opt::toggle("base64", "Secret is Base64", false).when(|o| !o.get("secret").is_empty())],
+        note: "Type the shared secret to check HS256, HS384 and HS512 tokens. Without it, don’t trust a token just because it reads well. Nothing leaves this machine.",
+    }],
+    run: |input, opts| {
+        let token: String = input.text.trim().trim_matches(['"', '\'']).trim_start_matches("Bearer ").chars().filter(|c| !c.is_whitespace()).collect();
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
             bail!("A token has three parts separated by dots. This has {}", parts.len());
@@ -318,8 +485,14 @@ pub static JWT: TextSpec = TextSpec {
             Some(exp) => (format!("Expires {}", relative(exp)), Tone::Good),
             None => ("Never expires".into(), Tone::Info),
         };
-        Ok(TextOut { text, badge: Some(badge), json: true, ..Default::default() })
+        let (badge, failed) = match check_signature(&header, &parts, opts)? {
+            Some(true) => ((format!("Signature is valid · {}", badge.0), badge.1), false),
+            Some(false) => (("Signature doesn’t match".into(), Tone::Warn), true),
+            None => (badge, false),
+        };
+        Ok(TextOut { text, badge: Some(badge), json: true, failed, ..Default::default() })
     },
+    ..TextSpec::BASE
 };
 
 // Timestamps
@@ -337,7 +510,28 @@ fn relative(time: DateTime<Utc>) -> String {
     if seconds < 0 { format!("{span} ago") } else { format!("in {span}") }
 }
 
-fn parse_moment(text: &str, unit: &str) -> Result<(DateTime<Utc>, String)> {
+/// Finds a time zone by its full name, its city, or any part of its name.
+fn find_zone(typed: &str) -> Result<chrono_tz::Tz> {
+    let plain = |name: &str| name.to_lowercase().replace(['_', '-'], " ");
+    let wanted = plain(typed.trim());
+    let zones = || chrono_tz::TZ_VARIANTS.iter().map(|zone| (*zone, plain(zone.name())));
+    if let Some((zone, _)) = zones().find(|(_, name)| *name == wanted) {
+        return Ok(zone);
+    }
+    let cities: Vec<_> = zones().filter(|(_, name)| name.rsplit('/').next() == Some(&wanted)).collect();
+    let found = if cities.is_empty() { zones().filter(|(_, name)| name.contains(&wanted)).collect() } else { cities };
+    match &found[..] {
+        [] => bail!("No time zone matches “{}”. Try a city, such as Madrid or New York", typed.trim()),
+        [(zone, _)] => Ok(*zone),
+        // Old names for the same place, such as US/… and America/…, sort after the current one.
+        several => {
+            let names: Vec<&str> = several.iter().take(6).map(|(zone, _)| zone.name()).collect();
+            bail!("Which one? {}{}", names.join(", "), if several.len() > 6 { format!(" and {} more", several.len() - 6) } else { String::new() })
+        }
+    }
+}
+
+fn parse_moment(text: &str, unit: &str, zone: Option<chrono_tz::Tz>) -> Result<(DateTime<Utc>, String)> {
     let text = text.trim();
     if let Ok(number) = text.parse::<i128>() {
         let unit = match unit {
@@ -368,26 +562,34 @@ fn parse_moment(text: &str, unit: &str) -> Result<(DateTime<Utc>, String)> {
         .find_map(|pattern| NaiveDateTime::parse_from_str(text, pattern).ok())
         .or_else(|| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0));
     let local = naive
-        .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+        .and_then(|naive| match zone {
+            Some(zone) => zone.from_local_datetime(&naive).earliest().map(|time| time.to_utc()),
+            None => Local.from_local_datetime(&naive).earliest().map(|time| time.to_utc()),
+        })
         .context("Not a timestamp or a date. Try 1714564800 or 2026-05-01 12:00")?;
-    Ok((local.to_utc(), "Local date".into()))
+    Ok((local, zone.map_or("Local date".into(), |zone| format!("Date in {}", zone.name()))))
 }
 
 pub static TIMESTAMP: TextSpec = TextSpec {
     input: Some("Paste a timestamp or a date, or leave this empty for the time now"),
-    reads_files: false,
     works_empty: true,
-    ext: txt,
     groups: &[Group {
         title: "",
-        opts: &[Opt::menu("unit", "Unit", &["Detect", "Seconds", "Milliseconds", "Microseconds", "Nanoseconds"], 0)],
-        note: "Dates without a time zone are read as local time.",
+        opts: &[
+            Opt::menu("unit", "Unit", &["Detect", "Seconds", "Milliseconds", "Microseconds", "Nanoseconds"], 0),
+            Opt::text("zone", "Time zone", "", "Local"),
+        ],
+        note: "Type a city or a full name, such as Tokyo or America/New_York. Dates without a time zone are read as being in this one.",
     }],
     run: |input, opts| {
-        let (time, kind) = if input.text.trim().is_empty() { (Utc::now(), "Now".into()) } else { parse_moment(input.text, opts.get("unit"))? };
-        let local = time.with_timezone(&Local);
+        let zone = if opts.get("zone").trim().is_empty() { None } else { Some(find_zone(opts.get("zone"))?) };
+        let (time, kind) = if input.text.trim().is_empty() { (Utc::now(), "Now".into()) } else { parse_moment(input.text, opts.get("unit"), zone)? };
+        let here = time.with_timezone(&Local);
+        let local = zone.map_or_else(|| here.fixed_offset(), |zone| time.with_timezone(&zone).fixed_offset());
+        const LONG: &str = "%A, %-d %B %Y, %H:%M:%S";
+        let there = zone.map(|zone| format!("{:<11}{} {}\n", "Zone", time.with_timezone(&zone).format(&format!("{LONG} %Z")), zone.name()));
         let rows = [
-            ("Local", local.format("%A, %-d %B %Y, %H:%M:%S").to_string()),
+            ("Local", here.format(LONG).to_string()),
             ("ISO 8601", local.to_rfc3339_opts(SecondsFormat::AutoSi, false)),
             ("UTC", time.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
             ("RFC 2822", local.to_rfc2822()),
@@ -397,8 +599,9 @@ pub static TIMESTAMP: TextSpec = TextSpec {
             ("Relative", relative(time)),
             ("Week", local.format("%G-W%V, day %j").to_string()),
         ];
-        info(rows.map(|(label, value)| format!("{label:<11}{value}")).join("\n"), kind)
+        info(there.unwrap_or_default() + &rows.map(|(label, value)| format!("{label:<11}{value}")).join("\n"), kind)
     },
+    ..TextSpec::BASE
 };
 
 // Links
@@ -442,9 +645,6 @@ fn clean_link(link: &str, removed: &mut usize) -> String {
 
 pub static CLEAN_LINKS: TextSpec = TextSpec {
     input: Some("Paste one or more links, or text with links in it"),
-    reads_files: false,
-    works_empty: false,
-    ext: txt,
     groups: &[Group { title: "", opts: &[], note: "Removes trackers like utm_source and fbclid, and opens up Google, Facebook, YouTube and Reddit redirects. Nothing is looked up online." }],
     run: |input, _| {
         let links = regex::Regex::new(r#"https?://[^\s<>"']+"#)?;
@@ -452,6 +652,7 @@ pub static CLEAN_LINKS: TextSpec = TextSpec {
         let text = links.replace_all(input.text, |found: &regex::Captures| clean_link(&found[0], &mut removed)).into_owned();
         if removed == 0 { info(text, "Nothing to remove") } else { good(text, format!("{removed} removed")) }
     },
+    ..TextSpec::BASE
 };
 
 // CSV and JSON
@@ -512,8 +713,6 @@ fn read_table(text: &str, opts: &Opts) -> Result<Vec<Vec<String>>> {
 
 pub static CSV_JSON: TextSpec = TextSpec {
     input: Some("Paste CSV or JSON, or drop a file"),
-    reads_files: false,
-    works_empty: false,
     ext: |o| match o.get("to") {
         "CSV" => "csv",
         "Markdown" => "md",
@@ -569,15 +768,13 @@ pub static CSV_JSON: TextSpec = TextSpec {
         };
         good(text, badge)
     },
+    ..TextSpec::BASE
 };
 
 // Regular expressions
 
 pub static REGEX: TextSpec = TextSpec {
     input: Some("Paste the text to search"),
-    reads_files: false,
-    works_empty: false,
-    ext: txt,
     groups: &[
         Group {
             title: "",
@@ -620,6 +817,7 @@ pub static REGEX: TextSpec = TextSpec {
         let text = if opts.on("swap") { regex.replace_all(input.text, opts.get("with")).into_owned() } else { listing };
         Ok(TextOut { text, badge, marks, ..Default::default() })
     },
+    ..TextSpec::BASE
 };
 
 // Unicode
@@ -640,9 +838,6 @@ fn odd_character(c: char) -> Option<&'static str> {
 
 pub static UNICODE: TextSpec = TextSpec {
     input: Some("Type or paste text to see every character"),
-    reads_files: false,
-    works_empty: false,
-    ext: txt,
     groups: &[Group {
         title: "",
         opts: &[Opt::toggle("odd", "Only show odd characters", false)],
@@ -671,6 +866,7 @@ pub static UNICODE: TextSpec = TextSpec {
         let badge = if marks.is_empty() { ("Nothing odd".to_string(), Tone::Good) } else { (format!("{} odd", marks.len()), Tone::Warn) };
         Ok(TextOut { text: lines.join("\n"), badge: Some(badge), marks, ..Default::default() })
     },
+    ..TextSpec::BASE
 };
 
 // Placeholder text
@@ -693,20 +889,37 @@ fn sentence(words: &[&str], opening: bool) -> String {
     picked.join(" ") + "."
 }
 
+/// Dresses a paragraph up: one with a heading, one with bold words, a list, then a quote.
+fn markdown_block(i: usize, paragraph: &str) -> String {
+    let words: Vec<&str> = paragraph.split(' ').collect();
+    match i % 4 {
+        _ if words.len() < 9 => paragraph.to_string(),
+        0 => {
+            let title = words[1..4].join(" ").replace([',', '.'], "");
+            format!("## {}\n\n{paragraph}", capitalize(&title))
+        }
+        1 => format!("{} **{}** {}", words[..3].join(" "), words[3..6].join(" "), words[6..].join(" ")),
+        2 => paragraph.split_inclusive('.').map(|sentence| format!("- {}", sentence.trim())).collect::<Vec<_>>().join("\n"),
+        _ => format!("> {paragraph}"),
+    }
+}
+
 pub static LOREM_IPSUM: TextSpec = TextSpec {
-    input: None,
-    reads_files: false,
     works_empty: true,
-    ext: |o| if o.get("format") == "HTML" { "html" } else { "txt" },
+    ext: |o| match o.get("format") {
+        "HTML" => "html",
+        "Markdown" => "md",
+        _ => "txt",
+    },
     groups: &[Group {
         title: "",
         opts: &[
             Opt::seg("unit", "Unit", &["Paragraphs", "Sentences", "Words"], 0),
             Opt::text("count", "How many", "3", "3"),
-            Opt::seg("format", "Format", &["Plain", "HTML"], 0),
+            Opt::seg("format", "Format", &["Plain", "HTML", "Markdown"], 0),
             Opt::toggle("start", "Start with “Lorem ipsum”", true),
         ],
-        note: "",
+        note: "Markdown adds headings, a list, a quote and some bold text between the paragraphs.",
     }],
     run: |_, opts| {
         let words: Vec<&str> = LOREM.split(' ').collect();
@@ -721,22 +934,21 @@ pub static LOREM_IPSUM: TextSpec = TextSpec {
                 .collect(),
         };
         let total: usize = paragraphs.iter().map(|p| p.split(' ').count()).sum();
-        let text = if opts.get("format") == "HTML" {
-            paragraphs.iter().map(|p| format!("<p>{p}</p>")).collect::<Vec<_>>().join("\n")
-        } else {
-            paragraphs.join("\n\n")
+        let text = match opts.get("format") {
+            "HTML" => paragraphs.iter().map(|p| format!("<p>{p}</p>")).collect::<Vec<_>>().join("\n"),
+            "Markdown" if opts.get("unit") == "Paragraphs" => paragraphs.iter().enumerate().map(|(i, p)| markdown_block(i, p)).collect::<Vec<_>>().join("\n\n"),
+            _ => paragraphs.join("\n\n"),
         };
         info(text, format::count(total, "word"))
     },
+    ..TextSpec::BASE
 };
 
 // Passwords
 
 pub static PASSWORD: TextSpec = TextSpec {
-    input: None,
-    reads_files: false,
     works_empty: true,
-    ext: txt,
+    private: true,
     groups: &[
         Group { title: "", opts: &[Opt::seg("kind", "Type", &["Password", "Passphrase"], 0), Opt::text("count", "How many", "5", "5")], note: "" },
         Group {
@@ -802,6 +1014,7 @@ pub static PASSWORD: TextSpec = TextSpec {
         };
         Ok(TextOut { text: made.join("\n"), badge: Some((format!("{label} · {bits:.0} bits"), tone)), ..Default::default() })
     },
+    ..TextSpec::BASE
 };
 
 // Case
@@ -870,9 +1083,6 @@ pub fn convert_case(line: &str, case: Case) -> String {
 
 pub static CASE_CONVERTER: TextSpec = TextSpec {
     input: Some("Type or paste text"),
-    reads_files: false,
-    works_empty: false,
-    ext: txt,
     groups: &[Group {
         title: "",
         opts: &[Opt::menu(
@@ -898,6 +1108,7 @@ pub static CASE_CONVERTER: TextSpec = TextSpec {
         let text = input.text.split('\n').map(|line| convert_case(line, case)).collect::<Vec<_>>().join("\n");
         info(text, opts.get("case"))
     },
+    ..TextSpec::BASE
 };
 
 // Word counts
@@ -948,7 +1159,7 @@ mod tests {
         for (key, value) in set {
             opts.set(key, *value);
         }
-        (spec.run)(&TextIn { text, file: None }, &opts)
+        (spec.run)(&TextIn { text, files: &[], history: &[], live: &Live::default() }, &opts)
     }
 
     #[test]
@@ -980,9 +1191,34 @@ mod tests {
     }
 
     #[test]
+    fn hex_and_binary_round_trip() {
+        assert_eq!(run(&BASE64, "hé", &[("as", "Hex")]).unwrap().text, "68 c3 a9");
+        assert_eq!(run(&BASE64, "0x68:C3 a9", &[("mode", "Decode"), ("as", "Hex")]).unwrap().text, "hé");
+        assert_eq!(run(&BASE64, "0110100001101001", &[("mode", "Decode"), ("as", "Binary")]).unwrap().text, "hi");
+        assert!(run(&BASE64, "68c", &[("mode", "Decode"), ("as", "Hex")]).is_err());
+    }
+
+    #[test]
+    fn jwt_signatures() {
+        // The example token from jwt.io.
+        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        assert!(!run(&JWT, token, &[("secret", "your-256-bit-secret")]).unwrap().failed);
+        assert!(run(&JWT, token, &[("secret", "your-256-bit-secreT")]).unwrap().failed);
+        let unsigned = "eyJhbGciOiJub25lIn0.e30.";
+        assert!(run(&JWT, unsigned, &[("secret", "x")]).is_err());
+    }
+
+    #[test]
+    fn zones_by_city() {
+        assert_eq!(find_zone("madrid").unwrap().name(), "Europe/Madrid");
+        assert_eq!(find_zone("new york").unwrap().name(), "America/New_York");
+        assert!(find_zone("indiana").err().unwrap().to_string().starts_with("Which one?"));
+    }
+
+    #[test]
     fn timestamps_detect_units() {
         for text in ["1714564800", "1714564800000", "2024-05-01T12:00:00Z"] {
-            assert_eq!(parse_moment(text, "Detect").unwrap().0.timestamp(), 1_714_564_800, "{text}");
+            assert_eq!(parse_moment(text, "Detect", None).unwrap().0.timestamp(), 1_714_564_800, "{text}");
         }
     }
 }

@@ -1,4 +1,22 @@
-//! Reads and changes the machine: disks, duplicates, Wi-Fi and sleep.
+//! Reads and changes the machine: disks, duplicates, Wi-Fi and sleep. Bigger tools are in `system/`.
+
+pub mod clear;
+pub mod clip;
+mod desktop;
+pub mod downloads;
+pub mod eject;
+pub mod fix;
+pub mod hidden;
+pub mod keyboard;
+pub mod monitors;
+pub mod mouse;
+pub mod permissions;
+pub mod power;
+pub mod present;
+pub mod rows;
+pub mod speed;
+pub mod startup;
+pub mod uninstall;
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -10,6 +28,7 @@ use anyhow::{Context, Result, bail};
 use walkdir::WalkDir;
 
 use crate::jobs::missing_program;
+use clear::Clear;
 
 fn output(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program).args(args).stdin(Stdio::null()).env("LC_ALL", "C.UTF-8").output().map_err(|err| missing_program(program, err))?;
@@ -56,6 +75,7 @@ pub struct Hog {
     pub path: PathBuf,
     pub size: u64,
     pub complete: bool,
+    pub clear: Option<Clear>,
 }
 
 /// The usual places that fill a Linux disk. Only the ones that exist are returned, largest first.
@@ -63,28 +83,28 @@ pub fn space_hogs() -> Vec<Hog> {
     let home = dirs::home_dir().unwrap_or_default();
     let cache = dirs::cache_dir().unwrap_or_else(|| home.join(".cache"));
     let data = dirs::data_dir().unwrap_or_else(|| home.join(".local/share"));
-    let places: [(&str, &str, &str, PathBuf); 12] = [
-        ("App Caches", "Files apps keep to start faster. Generally safe to remove: apps rebuild them.", "archive", cache),
-        ("Package Cache", "Installers pacman keeps after installing. Clean it with: sudo paccache -r", "package", "/var/cache/pacman/pkg".into()),
-        ("Trash", "Files you’ve deleted. They still use space until you empty the Trash.", "trash-2", data.join("Trash")),
-        ("Flatpak Apps", "Apps and runtimes. Remove unused ones with: flatpak uninstall --unused", "box", "/var/lib/flatpak".into()),
-        ("Flatpak App Data", "Settings and caches Flatpak apps keep, one folder per app.", "box", home.join(".var/app")),
-        ("Docker", "Images, containers and volumes. Clean it with: docker system prune", "container", "/var/lib/docker".into()),
-        ("Podman", "Images, containers and volumes. Clean it with: podman system prune", "container", data.join("containers")),
-        ("System Logs", "The systemd journal. Trim it with: sudo journalctl --vacuum-size=200M", "scroll-text", "/var/log/journal".into()),
-        ("Steam", "Installed games and shader caches. Remove games from Steam itself.", "gamepad-2", data.join("Steam")),
-        ("Cargo", "Downloaded Rust crates. Safe to remove: cargo downloads them again.", "package", home.join(".cargo/registry")),
-        ("npm", "Downloaded JavaScript packages. Clean it with: npm cache clean --force", "package", home.join(".npm")),
-        ("pnpm Store", "Downloaded JavaScript packages. Clean it with: pnpm store prune", "package", data.join("pnpm")),
+    let places: [(&str, &str, &str, PathBuf, Option<Clear>); 12] = [
+        ("App Caches", "Files apps keep to start faster. Generally safe to remove: apps rebuild them.", "archive", cache, Some(Clear::Caches)),
+        ("Package Cache", "Installers pacman keeps after installing. Trim keeps the last three versions of each.", "package", "/var/cache/pacman/pkg".into(), Some(Clear::Packages)),
+        ("Trash", "Files you’ve deleted. They still use space until you empty the Trash.", "trash-2", data.join("Trash"), Some(Clear::Trash)),
+        ("Flatpak Apps", "Apps and the runtimes they share. Remove apps with Uninstall App.", "box", "/var/lib/flatpak".into(), Some(Clear::Flatpaks)),
+        ("Flatpak App Data", "Settings and caches Flatpak apps keep, one folder per app.", "box", home.join(".var/app"), None),
+        ("Docker", "Images, containers and volumes. Clean it with: docker system prune", "container", "/var/lib/docker".into(), None),
+        ("Podman", "Images, containers and volumes. Clean it with: podman system prune", "container", data.join("containers"), None),
+        ("System Logs", "The systemd journal. Trim keeps the newest 200 MB.", "scroll-text", "/var/log/journal".into(), Some(Clear::Journal)),
+        ("Steam", "Installed games and shader caches. Remove games from Steam itself.", "gamepad-2", data.join("Steam"), None),
+        ("Cargo", "Downloaded Rust crates. Safe to remove: cargo downloads them again.", "package", home.join(".cargo/registry"), Some(Clear::Cargo)),
+        ("npm", "Downloaded JavaScript packages. Safe to remove: npm downloads them again.", "package", home.join(".npm"), Some(Clear::Npm)),
+        ("pnpm Store", "Downloaded JavaScript packages. Clear removes the ones no project uses.", "package", data.join("pnpm"), Some(Clear::Pnpm)),
     ];
     let mut hogs: Vec<Hog> = std::thread::scope(|scope| {
         let threads: Vec<_> = places
             .into_iter()
-            .filter(|(_, _, _, path)| path.exists())
-            .map(|(name, note, icon, path)| {
+            .filter(|(_, _, _, path, _)| path.exists())
+            .map(|(name, note, icon, path, clear)| {
                 scope.spawn(move || {
                     let (size, complete) = usage(&path);
-                    Hog { name, note, icon, path, size, complete }
+                    Hog { name, note, icon, path, size, complete, clear }
                 })
             })
             .collect();
@@ -106,6 +126,7 @@ pub fn space_hogs() -> Vec<Hog> {
             path: downloads,
             size,
             complete: true,
+            clear: Some(Clear::OldDownloads),
         });
     }
     hogs.sort_by_key(|hog| std::cmp::Reverse(hog.size));

@@ -25,13 +25,16 @@ impl AssetSource for Assets {
     }
 }
 
+/// A model for recognizing things in pictures.
+pub fn model(name: &str) -> &'static [u8] {
+    ASSETS.get_file(format!("models/{name}")).expect("models are embedded").contents()
+}
+
+pub fn fonts() -> impl Iterator<Item = &'static [u8]> {
+    let fonts = ASSETS.get_dir("fonts").expect("fonts are embedded");
+    fonts.files().filter(|file| file.path().extension().is_some_and(|ext| ext == "ttf")).map(|file| file.contents())
+}
+
 pub fn load_fonts(cx: &App) -> Result<()> {
-    let fonts = ASSETS
-        .get_dir("fonts")
-        .expect("fonts are embedded")
-        .files()
-        .filter(|file| file.path().extension().is_some_and(|ext| ext == "ttf"))
-        .map(|file| Cow::Borrowed(file.contents()))
-        .collect();
-    cx.text_system().add_fonts(fonts)
+    cx.text_system().add_fonts(fonts().map(Cow::Borrowed).collect())
 }

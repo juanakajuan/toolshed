@@ -7,35 +7,51 @@ description = "A personal toolbox of small media, document, file and developer t
 publish = false
 
 [dependencies]
+chrono-tz = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
+ammonia = "4"
 anyhow = "1"
+ashpd = { version = "0.13", default-features = false, features = ["global_shortcuts", "async-io", "screencast", "screenshot"] }
 async-channel = "2"
 base64 = "0.22"
 blake3 = "1"
 csv = "1"
 dirs = "6"
+futures-lite = "2"
 gpui = { version = "0.3", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 lopdf = "0.38"
+hmac = "0.12"
+htmd = "0.8"
 image = { version = "0.25", default-features = false, features = ["png"] }
 include_dir = "0.7"
 md-5 = "0.10"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
+raw-window-handle = "0.6"
 regex = "1"
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 sha1 = "0.10"
 sha2 = "0.10"
+signal-hook = "0.3"
+similar = { version = "2", features = ["unicode"] }
 smallvec = "1"
 tempfile = "3"
+tract-onnx = "0.23"
 trash = "5"
 unicode-segmentation = "1"
 unicode_names2 = "1"
 url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 walkdir = "2"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -45,3 +61,4 @@ opt-level = 2
 
 [profile.release]
 lto = "thin"
+strip = true

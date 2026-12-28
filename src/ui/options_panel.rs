@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use gpui::{Anchor, Context, Entity, EventEmitter, FontWeight, IntoElement, SharedString, Window, anchored, deferred, div, point, prelude::*, px};
 
 use super::editor::{Editor, EditorEvent, Mode};
-use super::widgets::{heading, icon, segments, shadow, small, switch};
+use super::widgets::{button, heading, pick_paths, toast_error, icon, segments, shadow, small, switch};
+use crate::i18n::tr;
 use crate::options::{Control, Group, Opt, Opts};
 use crate::theme::{Theme, theme};
 
@@ -52,6 +53,16 @@ impl OptionsPanel {
         &self.opts
     }
 
+    /// Changes an option from outside the panel, such as from a timeline or page picker.
+    pub fn set_value(&mut self, key: &'static str, value: &str, cx: &mut Context<Self>) {
+        if let Some(field) = self.fields.get(key) {
+            field.update(cx, |field, cx| field.set_text(value, cx));
+        }
+        if self.opts.get(key) != value {
+            self.set(key, value, cx);
+        }
+    }
+
     fn set(&mut self, key: &'static str, value: impl Into<String>, cx: &mut Context<Self>) {
         self.opts.set(key, value);
         cx.emit(OptionsChanged);
@@ -68,6 +79,29 @@ impl OptionsPanel {
                 segments(key, choices, &value, false, t, move |choice, _, cx| this.update(cx, |this, cx| this.set(key, choice, cx))).into_any_element()
             }
             Control::Text { .. } => div().w(px(150.)).text_size(px(13.)).child(self.fields[key].clone()).into_any_element(),
+            Control::File(accepts) => {
+                let name = if value.is_empty() { "None".to_string() } else { crate::format::file_name(std::path::Path::new(&value)) };
+                let picked = !value.is_empty();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().max_w(px(110.)).truncate().text_color(if picked { t.text } else { t.text_faint }).child(name))
+                    .when(picked, |d| {
+                        d.child(div().id((key, 1usize)).p(px(3.)).cursor_pointer().child(icon("x", 12., t.text_soft)).on_click(cx.listener(move |this, _, _, cx| this.set(key, "", cx))))
+                    })
+                    .child(button((key, 2usize), "Choose…").on_click(cx.listener(move |_, _, _, cx| {
+                        pick_paths(false, false, cx, move |this: &mut Self, paths, cx| {
+                            let Some(path) = paths.into_iter().next() else { return };
+                            if accepts.is_empty() || accepts.contains(&crate::format::extension(&path).as_str()) {
+                                this.set(key, path.to_string_lossy(), cx);
+                            } else {
+                                toast_error(format!("This needs one of: {}", accepts.join(", ")), cx);
+                            }
+                        })
+                    })))
+                    .into_any_element()
+            }
             Control::Menu(choices, _) => {
                 let open = self.open_menu == Some(key);
                 div()
@@ -75,7 +109,7 @@ impl OptionsPanel {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(SharedString::from(value.clone()))
+                    .child(choices.iter().find(|choice| **choice == value).map_or(SharedString::from(value.clone()), |choice| tr(choice)))
                     .child(div().size(px(20.)).rounded_full().bg(t.control).flex().items_center().justify_center().child(icon("chevrons-up-down", 12., t.text)))
                     .when(open, |d| d.child(self.menu(key, choices, &value, t, cx)))
                     .into_any_element()
@@ -116,7 +150,7 @@ impl OptionsPanel {
                     .whitespace_nowrap()
                     .hover(move |s| s.bg(accent).text_color(white))
                     .child(div().w(px(14.)).when(choice == value, |d| d.child(icon("check", 13., t.text))))
-                    .child(choice)
+                    .child(tr(choice))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.open_menu = None;
@@ -144,7 +178,7 @@ impl OptionsPanel {
             .gap(px(8.))
             .map(|d| if stacked { d.flex_col().items_start() } else { d.items_center() })
             .when(!last, |d| d.border_b_1().border_color(t.separator))
-            .child(div().flex_none().child(opt.label))
+            .child(div().flex_none().child(tr(opt.label)))
             .child(div().when(stacked, |d| d.self_end()).child(self.control(opt, t, cx)))
             .when(clickable, |d| {
                 d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| match opt.control {
@@ -184,7 +218,7 @@ impl Render for OptionsPanel {
                         .pt(px(8.))
                         .pb(px(10.))
                         .when(!group.title.is_empty(), |d| {
-                            d.child(div().px(px(10.)).pb(px(8.)).font_weight(FontWeight::SEMIBOLD).child(group.title))
+                            d.child(div().px(px(10.)).pb(px(8.)).font_weight(FontWeight::SEMIBOLD).child(tr(group.title)))
                         })
                         .when(count > 0, |d| {
                             d.child(

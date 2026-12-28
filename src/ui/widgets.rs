@@ -8,6 +8,7 @@ use gpui::{
     prelude::*, px, svg, white,
 };
 
+use crate::i18n::{Label, tr};
 use crate::theme::{DISPLAY, Theme, theme};
 
 pub const RADIUS: Pixels = px(26.);
@@ -35,22 +36,22 @@ pub fn title(text: impl Into<SharedString>, size: f32) -> Div {
     div().font_family(DISPLAY).font_weight(FontWeight::BOLD).text_size(px(size)).line_height(px(size * 1.2)).child(text.into())
 }
 
-pub fn heading(text: impl Into<SharedString>) -> Div {
-    title(text, 17.).font_weight(FontWeight::SEMIBOLD)
+pub fn heading(text: impl Label) -> Div {
+    title(text.label(), 17.).font_weight(FontWeight::SEMIBOLD)
 }
 
-pub fn small(text: impl Into<SharedString>, color: Hsla) -> Div {
-    div().text_size(px(12.)).line_height(px(15.)).text_color(color).child(text.into())
+pub fn small(text: impl Label, color: Hsla) -> Div {
+    div().text_size(px(12.)).line_height(px(15.)).text_color(color).child(text.label())
 }
 
 /// A big number with its unit in a quieter tone.
-pub fn figure(number: impl Into<SharedString>, unit: impl Into<SharedString>, size: f32, t: &Theme) -> Div {
+pub fn figure(number: impl Label, unit: impl Label, size: f32, t: &Theme) -> Div {
     div()
         .flex()
         .items_end()
         .gap(px(3.))
-        .child(title(number, size).line_height(px(size)))
-        .child(title(unit, (size * 0.44).max(13.)).text_color(t.text_faint).pb(px(size * 0.04)))
+        .child(title(number.label(), size).line_height(px(size)))
+        .child(title(unit.label(), (size * 0.44).max(13.)).text_color(t.text_faint).pb(px(size * 0.04)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,8 +74,8 @@ pub struct Button {
     click: Option<Click>,
 }
 
-pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    Button { id: id.into(), label: label.into(), icon: None, look: Look::Plain, disabled: false, click: None }
+pub fn button(id: impl Into<ElementId>, label: impl Label) -> Button {
+    Button { id: id.into(), label: label.label(), icon: None, look: Look::Plain, disabled: false, click: None }
 }
 
 impl Button {
@@ -149,7 +150,7 @@ pub fn switch(on: bool, t: &Theme) -> Div {
         .child(div().w(px(21.)).h(px(14.)).rounded_full().bg(white()).shadow(shadow(t, 1., 2.)))
 }
 
-pub fn pill(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
+pub fn pill(text: impl Label, bg: Hsla, fg: Hsla) -> Div {
     div()
         .px(px(8.))
         .h(px(20.))
@@ -162,7 +163,7 @@ pub fn pill(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
         .text_size(px(11.5))
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap()
-        .child(text.into())
+        .child(text.label())
 }
 
 /// A row of choices where one is on. `strong` gives the tab look above a tool.
@@ -191,7 +192,7 @@ pub fn segments(
             .cursor_pointer()
             .when(on, |d| d.bg(on_bg).text_color(on_fg).when(!strong, |d| d.shadow(shadow(t, 1., 2.))))
             .on_click(move |_, window, cx| pick(choice, window, cx))
-            .child(choice)
+            .child(tr(choice))
     }))
 }
 
@@ -259,8 +260,8 @@ fn show(text: SharedString, reveal: Option<PathBuf>, failed: bool, cx: &mut App)
     .detach();
 }
 
-pub fn toast(text: impl Into<SharedString>, reveal: Option<PathBuf>, cx: &mut App) {
-    show(text.into(), reveal, false, cx);
+pub fn toast(text: impl Label, reveal: Option<PathBuf>, cx: &mut App) {
+    show(text.label(), reveal, false, cx);
 }
 
 pub fn toast_error(err: impl std::fmt::Display, cx: &mut App) {

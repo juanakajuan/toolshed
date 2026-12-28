@@ -1,28 +1,31 @@
 //! Video and audio tools, all built on ffmpeg.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::Value;
 
-use crate::jobs::{BatchSpec, Hero, Job, Output, combined, separate};
+use super::speech;
+use crate::format;
+use crate::jobs::{BatchSpec, Hero, Job, Output, combined, missing_program, separate};
 use crate::options::{Group, Opt, Opts};
 
-const VIDEO: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "3gp", "ogv"];
-const AUDIO: &[&str] = &["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "aif", "m4b"];
-const AUDIO_OR_VIDEO: &[&str] = &[
+pub const VIDEO: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "3gp", "ogv"];
+pub const AUDIO: &[&str] = &["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "aif", "m4b"];
+pub const AUDIO_OR_VIDEO: &[&str] = &[
     "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "aif", "m4b", "mp4", "mov", "m4v", "mkv", "webm", "avi",
 ];
 
-struct Probe {
-    duration: f64,
-    width: u32,
-    height: u32,
+pub struct Probe {
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
     fps: String,
-    has_audio: bool,
+    pub has_audio: bool,
 }
 
-fn probe(job: &Job, path: &Path) -> Result<Probe> {
+pub fn probe(job: &Job, path: &Path) -> Result<Probe> {
     let json = job.exec(
         Command::new("ffprobe")
             .args(["-v", "error", "-show_streams", "-show_format", "-of", "json"])
@@ -53,29 +56,34 @@ fn probe(job: &Job, path: &Path) -> Result<Probe> {
     Ok(Probe { duration, width, height, fps, has_audio: kind("audio").is_some() })
 }
 
-fn ffmpeg() -> Command {
+pub fn ffmpeg() -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-y", "-progress", "pipe:1", "-nostats"]);
     cmd
 }
 
 /// Runs ffmpeg and reports progress against the expected length of the result.
-fn encode(job: &Job, cmd: &mut Command, seconds: f64) -> Result<()> {
+pub fn encode(job: &Job, cmd: &mut Command, seconds: f64) -> Result<()> {
+    encode_from(job, cmd, seconds, 0.)
+}
+
+/// Like [`encode`], when a part of the work is already done.
+fn encode_from(job: &Job, cmd: &mut Command, seconds: f64, done: f32) -> Result<()> {
     job.exec_lines(cmd, |line| {
         if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok())
             && seconds > 0.
         {
-            job.progress((us / 1e6 / seconds) as f32);
+            job.progress(done + (1. - done) * (us / 1e6 / seconds) as f32);
         }
     })
 }
 
-fn one(job: &Job, file: &str, name: String) -> Vec<Output> {
+pub fn one(job: &Job, file: &str, name: String) -> Vec<Output> {
     vec![Output { path: job.work(file), name }]
 }
 
 /// Reads `90`, `1:30` or `1:02:03.5` as seconds.
-fn parse_time(text: &str) -> Result<f64> {
+pub fn parse_time(text: &str) -> Result<f64> {
     let text = text.trim();
     let parts: Vec<f64> = text
         .split(':')
@@ -344,7 +352,7 @@ pub static MERGE_VIDEOS: BatchSpec = BatchSpec {
         let (mut graph, mut order) = (String::new(), String::new());
         for (i, (input, clip)) in job.inputs.iter().zip(&clips).enumerate() {
             if clip.width == 0 {
-                bail!("{} has no picture", crate::format::file_name(&input.path));
+                bail!("{} has no picture", format::file_name(&input.path));
             }
             cmd.arg("-i").arg(&input.safe);
             graph += &format!(
@@ -432,14 +440,16 @@ pub static EXTRACT_FRAMES: BatchSpec = BatchSpec {
             Opt::text("every", "Seconds apart", "5", "5").when(|o| o.get("mode") == "Every N seconds"),
             Opt::text("count", "How many", "10", "10").when(|o| o.get("mode") == "Evenly spaced"),
             Opt::text("at", "Time", "0:00", "0:00").when(|o| o.get("mode") == "Single frame"),
-            Opt::menu("format", "Format", &["PNG", "JPEG", "WebP"], 0),
+            Opt::menu("format", "Format", &["PNG", "JPEG", "WebP", "HEIC"], 0),
         ],
         note: "Frames keep the size of the video.",
     }],
     run: |job| {
         let info = probe(job, &job.input().safe)?;
         let opts = job.opts;
-        let ext = super::image_ext(opts.get("format"));
+        let heic = opts.get("format") == "HEIC";
+        // ffmpeg can't write HEIC, so those frames are saved as PNG first.
+        let ext = if heic { "png".into() } else { super::image_ext(opts.get("format")) };
         let mut cmd = ffmpeg();
         let seek = opts.get("mode") == "Single frame";
         if seek {
@@ -471,7 +481,22 @@ pub static EXTRACT_FRAMES: BatchSpec = BatchSpec {
         }
         cmd.arg(job.work(&format!("frame-%05d.{ext}")));
         encode(job, &mut cmd, info.duration)?;
-        super::numbered(job, "frame-", &ext)
+        let mut frames = super::numbered(job, "frame-", &ext)?;
+        if heic {
+            let total = frames.len() as f32;
+            for (i, frame) in frames.iter_mut().enumerate() {
+                let path = frame.path.with_extension("heic");
+                job.exec(Command::new("magick").arg(&frame.path).args(["-quality", "85"]).arg(&path))?;
+                if path.metadata().map_or(0, |meta| meta.len()) == 0 {
+                    bail!("ImageMagick could not write HEIC. It needs the libheif package");
+                }
+                std::fs::remove_file(&frame.path)?;
+                frame.name = format!("{}.heic", frame.name.trim_end_matches(".png"));
+                frame.path = path;
+                job.progress((i + 1) as f32 / total);
+            }
+        }
+        Ok(frames)
     },
 };
 
@@ -659,3 +684,442 @@ pub static CLEAN_AUDIO: BatchSpec = BatchSpec {
         Ok(one(job, &file, format!("{} cleaned.{ext}", job.stem())))
     },
 };
+
+/// Reads a percentage typed as `80` or `80%`.
+fn percent(opts: &Opts, key: &str, what: &str) -> Result<f64> {
+    let value: f64 = opts.get(key).trim().trim_end_matches('%').trim().parse().map_err(|_| anyhow!("{what} needs to be a number"))?;
+    if !(0. ..=400.).contains(&value) {
+        bail!("{what} needs to be between 0 and 400");
+    }
+    Ok(value / 100.)
+}
+
+pub static REPLACE_AUDIO: BatchSpec = BatchSpec {
+    verb: "Replace Audio",
+    noun: "videos",
+    accepts: VIDEO,
+    combine: separate,
+    hero: Hero::Output,
+    workers: 2,
+    groups: &[
+        Group {
+            title: "New sound",
+            opts: &[
+                Opt::file("sound", "File", AUDIO_OR_VIDEO),
+                Opt::text("volume", "Volume %", "100", "100"),
+                Opt::seg("short", "If it’s shorter", &["Loop", "Play once"], 0),
+            ],
+            note: "An audio file, or another video to take the sound from. If it’s longer than the video, it’s cut at the end.",
+        },
+        Group {
+            title: "Original sound",
+            opts: &[
+                Opt::seg("original", "Original", &["Remove", "Keep"], 0),
+                Opt::text("under", "Volume %", "25", "25").when(|o| o.get("original") == "Keep"),
+            ],
+            note: "Keep mixes both. The picture is copied as it is.",
+        },
+    ],
+    run: |job| {
+        let opts = job.opts;
+        let sound = opts.get("sound");
+        if sound.is_empty() {
+            bail!("Choose the new sound first");
+        }
+        let info = probe(job, &job.input().safe)?;
+        if info.width == 0 {
+            bail!("There is no picture in this file");
+        }
+        if info.duration <= 0. {
+            bail!("The length of this video is unknown");
+        }
+        let new = probe(job, Path::new(sound))?;
+        if !new.has_audio {
+            bail!("There is no sound in {}", format::file_name(Path::new(sound)));
+        }
+        let ext = match job.ext().as_str() {
+            ext @ ("mp4" | "mov" | "m4v" | "webm") => ext.to_string(),
+            _ => "mkv".into(),
+        };
+        let file = format!("out.{ext}");
+        let mut cmd = ffmpeg();
+        cmd.arg("-i").arg(&job.input().safe);
+        if opts.get("short") == "Loop" {
+            cmd.args(["-stream_loop", "-1"]);
+        }
+        cmd.arg("-i").arg(sound);
+        const SHAPE: &str = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad";
+        let mut graph = format!("[1:a:0]volume={},{SHAPE}", percent(opts, "volume", "Volume")?);
+        if opts.get("original") == "Keep" && info.has_audio {
+            graph += &format!(
+                "[new];[0:a:0]volume={},{SHAPE}[old];[old][new]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=0[a]",
+                percent(opts, "under", "Original volume")?
+            );
+        } else {
+            graph += "[a]";
+        }
+        cmd.args(["-filter_complex", &graph, "-map", "0:v:0", "-map", "[a]", "-c:v", "copy"]);
+        cmd.args(if ext == "webm" { ["-c:a", "libopus", "-b:a", "192k"] } else { ["-c:a", "aac", "-b:a", "192k"] });
+        cmd.args(["-t", &info.duration.to_string()]).arg(job.work(&file));
+        encode(job, &mut cmd, info.duration)?;
+        Ok(one(job, &file, format!("{} new audio.{ext}", job.stem())))
+    },
+};
+
+fn from_file(opts: &Opts) -> bool {
+    opts.get("from") == "Subtitle file"
+}
+
+/// Styled subtitles bring their own look.
+fn plain_subs(opts: &Opts) -> bool {
+    let file = opts.get("subs").to_lowercase();
+    !(from_file(opts) && (file.ends_with(".ass") || file.ends_with(".ssa")))
+}
+
+/// Subtitle files come in old encodings too. The renderer only reads UTF-8.
+fn read_subtitles(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("could not read {}", format::file_name(path)))?;
+    let wide = |order: fn([u8; 2]) -> u16| String::from_utf16_lossy(&bytes[2..].as_chunks().0.iter().map(|pair| order(*pair)).collect::<Vec<_>>());
+    Ok(match bytes.as_slice() {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
+        _ => match String::from_utf8(bytes) {
+            Ok(text) => text.trim_start_matches('\u{feff}').to_string(),
+            Err(err) => err.into_bytes().iter().map(|&byte| byte as char).collect(),
+        },
+    })
+}
+
+pub static BURN_SUBTITLES: BatchSpec = BatchSpec {
+    verb: "Burn In",
+    noun: "videos",
+    accepts: VIDEO,
+    combine: separate,
+    hero: Hero::Output,
+    workers: 1,
+    groups: &[
+        Group {
+            title: "",
+            opts: &[
+                Opt::seg("from", "Subtitles", &["Subtitle file", "Automatic"], 0),
+                Opt::file("subs", "File", &["srt", "vtt", "ass", "ssa"]).when(from_file),
+                Opt::menu("language", "Spoken language", speech::LANGUAGES, 0).when(|o| !from_file(o)),
+                Opt::menu("model", "Model", speech::MODELS, 1).when(|o| !from_file(o)),
+                Opt::toggle("translate", "Translate to English", false).when(|o| !from_file(o)),
+                Opt::toggle("keep", "Save the subtitles too", true).when(|o| !from_file(o)),
+            ],
+            note: "Automatic listens to the video with Whisper on this computer. The first use of a model downloads it.",
+        },
+        Group {
+            title: "Look",
+            opts: &[
+                Opt::menu("size", "Size", &["Small", "Medium", "Large", "Extra large"], 1).when(plain_subs),
+                Opt::seg("position", "Position", &["Bottom", "Top"], 0).when(plain_subs),
+                Opt::seg("style", "Style", &["Shadow", "Black box"], 0).when(plain_subs),
+            ],
+            note: "ASS files keep their own look. The text becomes part of the picture, so it can’t be turned off.",
+        },
+    ],
+    run: |job| {
+        let opts = job.opts;
+        let info = probe(job, &job.input().safe)?;
+        if info.width == 0 {
+            bail!("There is no picture in this file");
+        }
+        let mut out = Vec::new();
+        let subs = if from_file(opts) {
+            let path = Path::new(opts.get("subs"));
+            if path.as_os_str().is_empty() {
+                bail!("Choose a subtitle file first");
+            }
+            let text = read_subtitles(path)?;
+            if !text.contains("-->") && !text.contains("Dialogue:") {
+                bail!("There are no subtitles in {}", format::file_name(path));
+            }
+            let name = format!("subs.{}", format::extension(path));
+            std::fs::write(job.work(&name), text)?;
+            name
+        } else {
+            let cues = speech::transcribe(job, &job.input().safe, opts, 0.6)?;
+            std::fs::write(job.work("subs.srt"), speech::srt(&cues))?;
+            if opts.on("keep") {
+                std::fs::copy(job.work("subs.srt"), job.work("keep.srt"))?;
+                out.extend(one(job, "keep.srt", format!("{}.srt", job.stem())));
+            }
+            "subs.srt".into()
+        };
+        let mut filter = format!("subtitles={subs}");
+        if plain_subs(opts) {
+            // The renderer measures in 288ths of the height. Narrow videos get smaller text so lines still fit.
+            let narrow = (f64::from(info.width) / f64::from(info.height.max(1))).min(1.);
+            let size = narrow
+                * match opts.get("size") {
+                    "Small" => 13.,
+                    "Large" => 21.,
+                    "Extra large" => 27.,
+                    _ => 17.,
+                };
+            let look = if opts.get("style") == "Black box" { "BorderStyle=3,Outline=2,Shadow=0,OutlineColour=&H00000000" } else { "BorderStyle=1,Outline=0.8,Shadow=0.8" };
+            // Top center is 6 in the numbering this filter uses.
+            let place = if opts.get("position") == "Top" { 6 } else { 2 };
+            filter += &format!(":force_style='FontName=Sans,Bold=1,Fontsize={size:.1},Alignment={place},MarginV=14,{look}'");
+        }
+        filter += &format!(",{EVEN}");
+        let mut cmd = ffmpeg();
+        // Run inside the work folder, so its path needs no escaping in the filter.
+        cmd.current_dir(job.work("")).arg("-i").arg(&job.input().safe).args(STREAMS).args(["-vf", &filter]);
+        cmd.args(H264).args(["-crf", "20"]).args(AAC).args(["-movflags", "+faststart"]).arg(job.work("out.mp4"));
+        encode_from(job, &mut cmd, info.duration, if from_file(opts) { 0. } else { 0.6 })?;
+        out.insert(0, one(job, "out.mp4", format!("{} subtitled.mp4", job.stem())).remove(0));
+        Ok(out)
+    },
+};
+
+// Media Info
+
+pub struct InfoSection {
+    pub title: String,
+    pub icon: &'static str,
+    pub rows: Vec<(String, String)>,
+}
+
+fn ffprobe(path: &Path) -> Result<Value> {
+    let path = std::path::absolute(path)?;
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-show_format", "-show_chapters", "-of", "json"])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| missing_program("ffprobe", err))?;
+    if !out.status.success() {
+        bail!("This doesn’t look like a video or audio file");
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn num(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+/// The length of a file in seconds.
+pub fn length(path: &Path) -> Result<f64> {
+    num(&ffprobe(path)?["format"]["duration"]).filter(|d| *d > 0.).context("the length of this file is unknown")
+}
+
+/// `1:02:03.5`, the way times are typed in options.
+pub fn clock(seconds: f64) -> String {
+    let tenths = (seconds * 10.).round() as u64;
+    let (whole, part) = (tenths / 10, tenths % 10);
+    let mut out = if whole >= 3600 { format!("{}:{:02}:{:02}", whole / 3600, whole / 60 % 60, whole % 60) } else { format!("{}:{:02}", whole / 60, whole % 60) };
+    if part > 0 {
+        out += &format!(".{part}");
+    }
+    out
+}
+
+fn bitrate(bits: f64) -> String {
+    if bits >= 1e6 { format!("{:.1} Mbps", bits / 1e6) } else { format!("{:.0} kbps", bits / 1e3) }
+}
+
+/// A frame rate from a fraction such as `30000/1001`.
+fn frame_rate(text: &str) -> Option<String> {
+    let (top, bottom) = text.split_once('/')?;
+    let rate = top.parse::<f64>().ok()? / bottom.parse::<f64>().ok()?;
+    if !rate.is_finite() || rate <= 0. {
+        return None;
+    }
+    let short = format!("{rate:.3}");
+    Some(format!("{} fps", short.trim_end_matches('0').trim_end_matches('.')))
+}
+
+fn shape(w: u64, h: u64) -> String {
+    let (mut a, mut b) = (w, h);
+    while b > 0 {
+        (a, b) = (b, a % b);
+    }
+    let (x, y) = (w / a.max(1), h / a.max(1));
+    if x > 64 || y > 64 { format!("{:.2}:1", w as f64 / h.max(1) as f64) } else { format!("{x}:{y}") }
+}
+
+pub fn media_info(path: &Path) -> Result<Vec<InfoSection>> {
+    let info = ffprobe(path)?;
+    let text = |value: &Value| value.as_str().filter(|s| !s.is_empty() && *s != "unknown").map(str::to_string);
+    let format = &info["format"];
+    let mut sections = Vec::new();
+
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut row = |label: &str, value: Option<String>| {
+        if let Some(value) = value {
+            rows.push((label.into(), value));
+        }
+    };
+    row("Length", num(&format["duration"]).map(clock));
+    row("Size", path.metadata().ok().map(|meta| format::size(meta.len())));
+    row("Bitrate", num(&format["bit_rate"]).map(bitrate));
+    let ext = format::extension(path);
+    let known = format["format_name"].as_str().is_some_and(|names| names.split(',').any(|name| name == ext));
+    row("Container", if known { Some(ext.to_uppercase()) } else { text(&format["format_long_name"]) });
+    row("Chapters", info["chapters"].as_array().map(Vec::len).filter(|n| *n > 0).map(|n| n.to_string()));
+    sections.push(InfoSection { title: "File".into(), icon: "file", rows });
+
+    let streams = info["streams"].as_array().cloned().unwrap_or_default();
+    let counts = |kind: &str| streams.iter().filter(|s| s["codec_type"] == kind).count();
+    let mut seen = std::collections::HashMap::new();
+    for stream in &streams {
+        let kind = stream["codec_type"].as_str().unwrap_or("");
+        let cover = stream["disposition"]["attached_pic"] == 1;
+        let (name, icon) = match kind {
+            "video" if cover => ("Cover picture", "image"),
+            "video" => ("Video", "video"),
+            "audio" => ("Audio", "music"),
+            "subtitle" => ("Subtitles", "file-text"),
+            _ => continue,
+        };
+        let nth = seen.entry(name).and_modify(|n| *n += 1).or_insert(1);
+        let title = if counts(kind) > 1 && !cover { format!("{name} {nth}") } else { name.into() };
+        let mut rows = Vec::new();
+        let mut row = |label: &str, value: Option<String>| {
+            if let Some(value) = value {
+                rows.push((label.to_string(), value));
+            }
+        };
+        // Long names list every alias: "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10".
+        row("Codec", text(&stream["codec_long_name"]).or_else(|| text(&stream["codec_name"])).map(|name| name.split(" / ").next().unwrap_or(&name).to_string()));
+        row("Profile", text(&stream["profile"]));
+        if let (Some(w), Some(h)) = (stream["width"].as_u64(), stream["height"].as_u64()) {
+            row("Resolution", Some(format!("{w} × {h} ({})", shape(w, h))));
+        }
+        let turn = stream["side_data_list"].as_array().into_iter().flatten().find_map(|side| side["rotation"].as_f64()).filter(|deg| *deg != 0.);
+        row("Rotation", turn.map(|deg| format!("{deg}°")));
+        if kind == "video" && !cover {
+            row("Frame rate", stream["avg_frame_rate"].as_str().and_then(frame_rate));
+            row("Pixel format", text(&stream["pix_fmt"]));
+            row("Color", text(&stream["color_space"]));
+            row("Dynamic range", match stream["color_transfer"].as_str() {
+                Some("smpte2084") => Some("HDR (PQ)".into()),
+                Some("arib-std-b67") => Some("HDR (HLG)".into()),
+                _ => None,
+            });
+            row("Frames", num(&stream["nb_frames"]).map(|n| format::thousands(n as u64)));
+        }
+        if kind == "audio" {
+            row("Sample rate", num(&stream["sample_rate"]).map(|hz| format!("{} kHz", hz / 1000.)));
+            row("Channels", stream["channels"].as_u64().map(|n| match text(&stream["channel_layout"]) {
+                Some(layout) => format!("{n} ({layout})"),
+                None => n.to_string(),
+            }));
+            row("Bit depth", num(&stream["bits_per_raw_sample"]).or_else(|| num(&stream["bits_per_sample"])).filter(|n| *n > 0.).map(|n| format!("{n} bits")));
+        }
+        row("Bitrate", num(&stream["bit_rate"]).map(bitrate));
+        row("Language", text(&stream["tags"]["language"]).filter(|lang| lang != "und"));
+        row("Title", text(&stream["tags"]["title"]));
+        sections.push(InfoSection { title, icon, rows });
+    }
+
+    let rows: Vec<(String, String)> = format["tags"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !["major_brand", "minor_version", "compatible_brands"].contains(&key.as_str()))
+        .filter_map(|(key, value)| Some((tag_name(key), text(value)?)))
+        .collect();
+    if !rows.is_empty() {
+        sections.push(InfoSection { title: "Metadata".into(), icon: "info", rows });
+    }
+    Ok(sections)
+}
+
+fn tag_name(key: &str) -> String {
+    let known = match key.to_lowercase().as_str() {
+        "creation_time" => "Created",
+        "location" | "com.apple.quicktime.location.iso6709" => "Location",
+        "com.apple.quicktime.make" => "Camera maker",
+        "com.apple.quicktime.model" => "Camera",
+        "com.apple.quicktime.software" => "Software",
+        "com.apple.quicktime.creationdate" => "Created, local time",
+        "encoder" => "Written by",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.into();
+    }
+    let words = key.rsplit('.').next().unwrap_or(key).replace(['_', '-'], " ");
+    let mut chars = words.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect()).unwrap_or_default()
+}
+
+/// The report as plain text, for copying and saving.
+pub fn info_text(name: &str, sections: &[InfoSection]) -> String {
+    let mut out = format!("{name}\n");
+    for section in sections {
+        out += &format!("\n{}\n", section.title);
+        for (label, value) in &section.rows {
+            out += &format!("  {label}: {}\n", value.replace('\n', " "));
+        }
+    }
+    out
+}
+
+// Trim timeline
+
+/// What a file looks or sounds like from start to end.
+pub enum Strip {
+    /// Frames side by side in one PNG.
+    Frames(std::path::PathBuf),
+    /// Loudness from 0 to 1.
+    Wave(Vec<f32>),
+}
+
+const FRAMES: usize = 14;
+
+pub fn strip(path: &Path, seconds: f64, folder: &Path) -> Result<Strip> {
+    let path = std::path::absolute(path)?;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin", "-y"]).stdin(Stdio::null()).stderr(Stdio::null());
+    if AUDIO.contains(&format::extension(&path).as_str()) {
+        const BARS: usize = 220;
+        const RATE: f64 = 4000.;
+        let out = cmd.arg("-i").arg(&path).args(["-map", "0:a:0", "-ac", "1", "-ar", "4000", "-f", "s16le", "-"]).output().map_err(|err| missing_program("ffmpeg", err))?;
+        let samples = out.stdout.as_chunks().0.iter().map(|pair| f32::from(i16::from_le_bytes(*pair).unsigned_abs()) / 32768.);
+        let per_bar = seconds * RATE / BARS as f64;
+        let mut bars = vec![0f32; BARS];
+        for (i, sample) in samples.enumerate() {
+            let bar = &mut bars[((i as f64 / per_bar) as usize).min(BARS - 1)];
+            *bar = bar.max(sample);
+        }
+        let top = bars.iter().copied().fold(0.01, f32::max);
+        bars.iter_mut().for_each(|bar| *bar /= top);
+        return Ok(Strip::Wave(bars));
+    }
+    // Seeking to each frame is much faster than decoding a long video.
+    let mut graph = String::new();
+    for i in 0..FRAMES {
+        cmd.args(["-ss", &format!("{:.3}", seconds * (i as f64 + 0.5) / FRAMES as f64)]).arg("-i").arg(&path);
+        graph += &format!("[{i}:v:0]trim=end_frame=1,setpts=0,scale=128:96:force_original_aspect_ratio=increase,crop=128:96,setsar=1[f{i}];");
+    }
+    graph += &(0..FRAMES).map(|i| format!("[f{i}]")).collect::<String>();
+    graph += &format!("hstack=inputs={FRAMES}");
+    let file = folder.join(format!("{}.png", uuid::Uuid::new_v4()));
+    cmd.args(["-filter_complex", &graph, "-frames:v", "1"]).arg(&file);
+    cmd.status().map_err(|err| missing_program("ffmpeg", err))?;
+    if !file.exists() {
+        bail!("could not read frames");
+    }
+    Ok(Strip::Frames(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_round_trip() {
+        for (seconds, text) in [(0., "0:00"), (90., "1:30"), (3723.5, "1:02:03.5"), (59.96, "1:00")] {
+            assert_eq!(clock(seconds), text);
+            assert!((parse_time(text).unwrap() - seconds).abs() < 0.05);
+        }
+        for bad in ["", "x", "-1", "1:2:3:4", "inf"] {
+            assert!(parse_time(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+}

@@ -6,4 +6,8 @@ pub mod options_panel;
 pub mod screens;
 pub mod shell;
 pub mod text_view;
+pub mod page_picker;
+pub mod timeline;
 pub mod widgets;
+pub mod launcher;
+mod settings;

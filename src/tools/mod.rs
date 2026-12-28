@@ -1,9 +1,24 @@
+pub mod vision;
+pub mod scan;
+pub mod convert;
+pub mod browser;
+pub mod capture;
+pub mod crop_video;
+pub mod diff;
 pub mod docs;
+pub mod geo;
+pub mod draw;
 pub mod images;
+pub mod llm;
+pub mod markup;
 pub mod media;
+pub mod pdf_edit;
+pub mod pdf_form;
 pub mod rename;
+pub mod speech;
 pub mod system;
 pub mod text;
+pub mod watermark;
 
 use anyhow::Result;
 

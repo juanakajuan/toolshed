@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -66,6 +66,7 @@ pub struct Job<'a> {
     work: PathBuf,
     cancel: &'a Cancel,
     report: &'a (dyn Fn(f32) + Sync),
+    note: Mutex<String>,
 }
 
 #[derive(Default)]
@@ -93,10 +94,25 @@ fn package(program: &str) -> &str {
         "magick" => "imagemagick",
         "pdftoppm" | "pdftotext" | "pdfunite" | "pdfinfo" => "poppler",
         "gs" => "ghostscript",
+        "zbarimg" => "zbar",
         "soffice" => "libreoffice-fresh",
         "bsdtar" => "libarchive",
         "ffprobe" => "ffmpeg",
         "nmcli" => "networkmanager",
+        "import" => "imagemagick",
+        "pdftohtml" => "poppler",
+        "wl-copy" => "wl-clipboard",
+        "pactl" => "libpulse",
+        "pw-play" => "pipewire-audio",
+        "wl-paste" => "wl-clipboard",
+        "busctl" | "systemctl" | "systemd-inhibit" => "systemd",
+        "kreadconfig6" | "kwriteconfig6" => "kconfig",
+        "kde-inhibit" => "kde-cli-tools",
+        "lsblk" => "util-linux",
+        "udisksctl" => "udisks2",
+        "readelf" => "binutils",
+        "paccache" => "pacman-contrib",
+        "pkexec" => "polkit",
         other => other,
     }
 }
@@ -132,6 +148,11 @@ impl Job<'_> {
         (self.report)(fraction.clamp(0., 1.));
     }
 
+    /// Says something about the result that its size doesn't, shown with the finished file.
+    pub fn note(&self, text: impl Into<String>) {
+        *self.note.lock().unwrap() = text.into();
+    }
+
     pub fn exec(&self, cmd: &mut Command) -> Result<String> {
         let mut out = String::new();
         self.exec_lines(cmd, |line| {
@@ -139,6 +160,34 @@ impl Job<'_> {
             out.push('\n');
         })?;
         Ok(out)
+    }
+
+    /// Starts a program to exchange messages with. It is stopped when `talk` is done.
+    pub fn converse<T>(&self, cmd: &mut Command, talk: impl FnOnce(ChildStdin, ChildStdout) -> Result<T>) -> Result<T> {
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+        let (mut child, group) = {
+            let mut groups = self.cancel.groups.lock().unwrap();
+            if self.cancel.stopped() {
+                bail!("Stopped");
+            }
+            let child = cmd.spawn().map_err(|err| missing_program(&program, err))?;
+            let group = Pid::from_child(&child);
+            groups.insert(group);
+            (child, group)
+        };
+        let result = talk(child.stdin.take().expect("stdin is piped"), child.stdout.take().expect("stdout is piped"));
+        {
+            // Not reaped yet, so the id still belongs to this program.
+            let mut groups = self.cancel.groups.lock().unwrap();
+            let _ = kill_process_group(group, Signal::KILL);
+            groups.remove(&group);
+        }
+        let _ = child.wait();
+        if self.cancel.stopped() {
+            bail!("Stopped");
+        }
+        result
     }
 
     /// Runs a program to its end, handing over each line it prints.
@@ -204,6 +253,8 @@ pub enum Event {
 pub struct Done {
     pub files: Vec<PathBuf>,
     pub bytes: u64,
+    /// What the tool said with [`Job::note`], or empty.
+    pub note: String,
 }
 
 pub struct Run {
@@ -293,6 +344,31 @@ pub fn start(tool: &str, spec: &'static BatchSpec, files: Vec<PathBuf>, opts: Op
     Ok(run)
 }
 
+/// Links the files under plain names in `folder`.
+fn link_inputs(files: &[PathBuf], folder: &Path) -> Result<Vec<Input>> {
+    files
+        .iter()
+        .enumerate()
+        .map(|(n, path)| {
+            let path = std::path::absolute(path)?;
+            path.metadata().with_context(|| format!("could not read {}", format::file_name(&path)))?;
+            let ext: String = format::extension(&path).chars().filter(char::is_ascii_alphanumeric).collect();
+            let safe = folder.join(if ext.is_empty() { format!("in{n}") } else { format!("in{n}.{ext}") });
+            std::os::unix::fs::symlink(&path, &safe)?;
+            Ok(Input { path, safe })
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
+/// Gives code outside a [`BatchSpec`] a [`Job`], with a work folder in `dir` that goes away afterwards.
+pub fn with_job<T>(files: &[PathBuf], opts: &Opts, cancel: &Cancel, report: &(dyn Fn(f32) + Sync), dir: &Path, run: impl FnOnce(&Job) -> Result<T>) -> Result<T> {
+    let links = tempfile::tempdir().context("could not create a temporary folder")?;
+    let inputs = link_inputs(files, links.path())?;
+    std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let work = tempfile::Builder::new().prefix(".working-").tempdir_in(dir).with_context(|| format!("could not write to {}", dir.display()))?;
+    run(&Job { inputs, opts, work: work.path().to_path_buf(), cancel, report, note: Mutex::default() })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_one(
     spec: &BatchSpec,
@@ -305,28 +381,17 @@ fn run_one(
     report: &(dyn Fn(f32) + Sync),
 ) -> Result<Done> {
     let links = tempfile::tempdir().context("could not create a temporary folder")?;
-    let inputs = files
-        .iter()
-        .enumerate()
-        .map(|(n, path)| {
-            let path = std::path::absolute(path)?;
-            path.metadata().with_context(|| format!("could not read {}", format::file_name(&path)))?;
-            let ext: String = format::extension(&path).chars().filter(char::is_ascii_alphanumeric).collect();
-            let safe = links.path().join(if ext.is_empty() { format!("in{n}") } else { format!("in{n}.{ext}") });
-            std::os::unix::fs::symlink(&path, &safe)?;
-            Ok(Input { path, safe })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let inputs = link_inputs(files, links.path())?;
 
     let work = tempfile::Builder::new().prefix(&format!(".working-{ix}-")).tempdir_in(folder)?;
-    let job = Job { inputs, opts, work: work.path().to_path_buf(), cancel, report };
+    let job = Job { inputs, opts, work: work.path().to_path_buf(), cancel, report, note: Mutex::default() };
     let outputs = (spec.run)(&job)?;
     if outputs.is_empty() {
         bail!("There was nothing to save");
     }
 
     let _placing = placing.lock().unwrap();
-    let mut done = Done { files: Vec::new(), bytes: 0 };
+    let mut done = Done { files: Vec::new(), bytes: 0, note: job.note.into_inner().unwrap() };
     for output in outputs {
         let dest = free_path(folder, &output.name);
         std::fs::rename(&output.path, &dest).with_context(|| format!("could not save {}", output.name))?;

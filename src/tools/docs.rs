@@ -1,13 +1,16 @@
 //! PDF, document, text recognition and archive tools.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use lopdf::Document;
+use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
+use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, ObjectId, Permissions, dictionary};
+use rand::Rng;
 
-use super::{images::IMAGES, name_or};
+use super::{convert, images::IMAGES, name_or};
 use crate::format;
 use crate::jobs::{BatchSpec, Hero, Job, Output, combined, separate};
 use crate::options::{Group, Opt, Opts};
@@ -44,7 +47,7 @@ pub fn parse_pages(text: &str, last: u32) -> Result<Vec<Vec<u32>>> {
     Ok(out)
 }
 
-fn load(path: &Path) -> Result<Document> {
+pub(super) fn load(path: &Path) -> Result<Document> {
     let doc = Document::load(path).context("could not read this PDF")?;
     if doc.is_encrypted() {
         bail!("This PDF has a password. Use Remove Password first");
@@ -67,13 +70,126 @@ fn pdf(job: &Job, path: PathBuf, suffix: &str) -> Vec<Output> {
     vec![Output { path, name: format!("{}{suffix}.pdf", job.stem()) }]
 }
 
-fn unite(job: &Job, parts: &[PathBuf], out: &Path) -> Result<()> {
+pub(super) fn unite(job: &Job, parts: &[PathBuf], out: &Path) -> Result<()> {
     if let [only] = parts {
         std::fs::copy(only, out)?;
         return Ok(());
     }
     job.exec(Command::new("pdfunite").args(parts).arg(out))?;
     Ok(())
+}
+
+/// A bookmark. Pages count from 0.
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    title: String,
+    page: usize,
+    children: Vec<Entry>,
+}
+
+fn shift(entries: &mut [Entry], by: usize) {
+    for entry in entries {
+        entry.page += by;
+        shift(&mut entry.children, by);
+    }
+}
+
+/// Reads the bookmarks of a PDF. Broken ones and links to other places are left out.
+fn outline(doc: &Document) -> Vec<Entry> {
+    let pages: BTreeMap<ObjectId, usize> = doc.get_pages().into_values().enumerate().map(|(i, id)| (id, i)).collect();
+    let mut seen = BTreeSet::new();
+    let first = doc.catalog().ok().and_then(|catalog| catalog.get_deref(b"Outlines", doc).ok()).and_then(|root| root.as_dict().ok()).and_then(|root| root.get(b"First").ok());
+    first.map(|first| read_entries(doc, first, &pages, &mut seen)).unwrap_or_default()
+}
+
+fn read_entries(doc: &Document, first: &Object, pages: &BTreeMap<ObjectId, usize>, seen: &mut BTreeSet<ObjectId>) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut next = first.as_reference().ok();
+    // Damaged files can link in circles.
+    while let Some(id) = next.filter(|id| seen.len() < 20_000 && seen.insert(*id)) {
+        let Ok(item) = doc.get_dictionary(id) else { break };
+        next = item.get(b"Next").and_then(Object::as_reference).ok();
+        let children = item.get(b"First").map(|first| read_entries(doc, first, pages, seen)).unwrap_or_default();
+        let target = item.get_deref(b"Dest", doc).ok().or_else(|| {
+            let action = item.get_deref(b"A", doc).ok()?.as_dict().ok()?;
+            action.get(b"S").and_then(Object::as_name).is_ok_and(|kind| kind == b"GoTo").then(|| action.get_deref(b"D", doc).ok())?
+        });
+        let page = target.and_then(|target| target_page(doc, target, pages)).or_else(|| children.first().map(|child| child.page));
+        let title = item.get_deref(b"Title", doc).ok().and_then(|title| lopdf::decode_text_string(title).ok()).unwrap_or_default();
+        match page {
+            Some(page) => entries.push(Entry { title: title.trim().to_string(), page, children }),
+            None => entries.extend(children),
+        }
+    }
+    entries
+}
+
+fn target_page(doc: &Document, target: &Object, pages: &BTreeMap<ObjectId, usize>) -> Option<usize> {
+    let named = match target {
+        Object::Name(name) | Object::String(name, _) => {
+            let catalog = doc.catalog().ok()?;
+            let old = catalog.get_deref(b"Dests", doc).ok().and_then(|dests| dests.as_dict().ok()).and_then(|dests| dests.get_deref(name, doc).ok());
+            let tree = || catalog.get_deref(b"Names", doc).ok()?.as_dict().ok()?.get_deref(b"Dests", doc).ok()?.as_dict().ok();
+            old.or_else(|| find_name(doc, tree()?, name, 0))?
+        }
+        other => other,
+    };
+    let list = match named {
+        Object::Dictionary(dict) => dict.get_deref(b"D", doc).ok()?.as_array().ok()?,
+        other => other.as_array().ok()?,
+    };
+    pages.get(&list.first()?.as_reference().ok()?).copied()
+}
+
+/// Looks a name up in a name tree.
+fn find_name<'a>(doc: &'a Document, node: &'a Dictionary, name: &[u8], depth: usize) -> Option<&'a Object> {
+    if let Ok(names) = node.get_deref(b"Names", doc).and_then(Object::as_array) {
+        let found = names.as_chunks().0.iter().find(|[key, _]| key.as_str().is_ok_and(|key| key == name))?;
+        return doc.dereference(&found[1]).ok().map(|(_, value)| value);
+    }
+    let kids = node.get_deref(b"Kids", doc).and_then(Object::as_array).ok()?;
+    kids.iter().filter(|_| depth < 20).find_map(|kid| find_name(doc, doc.get_dictionary(kid.as_reference().ok()?).ok()?, name, depth + 1))
+}
+
+/// Gives the document these bookmarks in place of its own.
+fn set_outline(doc: &mut Document, entries: &[Entry]) -> Result<()> {
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    let root = doc.new_object_id();
+    let (first, last) = write_entries(doc, root, entries, &pages);
+    let mut dict = dictionary! { "Type" => "Outlines", "Count" => entries.len() as i64 };
+    dict.set("First", first);
+    dict.set("Last", last);
+    doc.objects.insert(root, dict.into());
+    let catalog = doc.catalog_mut()?;
+    catalog.set("Outlines", root);
+    catalog.set("PageMode", "UseOutlines");
+    Ok(())
+}
+
+fn write_entries(doc: &mut Document, parent: ObjectId, entries: &[Entry], pages: &[ObjectId]) -> (ObjectId, ObjectId) {
+    let ids: Vec<ObjectId> = entries.iter().map(|_| doc.new_object_id()).collect();
+    for (i, entry) in entries.iter().enumerate() {
+        let mut dict = dictionary! {
+            "Title" => lopdf::text_string(&entry.title),
+            "Parent" => parent,
+            "Dest" => vec![pages[entry.page].into(), "Fit".into()],
+        };
+        if i > 0 {
+            dict.set("Prev", ids[i - 1]);
+        }
+        if let Some(next) = ids.get(i + 1) {
+            dict.set("Next", *next);
+        }
+        if !entry.children.is_empty() {
+            let (first, last) = write_entries(doc, ids[i], &entry.children, pages);
+            dict.set("First", first);
+            dict.set("Last", last);
+            // Negative means folded up.
+            dict.set("Count", -(entry.children.len() as i64));
+        }
+        doc.objects.insert(ids[i], dict.into());
+    }
+    (ids[0], ids[ids.len() - 1])
 }
 
 pub static MERGE_PDFS: BatchSpec = BatchSpec {
@@ -85,7 +201,7 @@ pub static MERGE_PDFS: BatchSpec = BatchSpec {
     workers: 1,
     groups: &[Group {
         title: "",
-        opts: &[Opt::text("name", "File name", "Merged", "Merged")],
+        opts: &[Opt::text("name", "File name", "Merged", "Merged"), Opt::toggle("bookmarks", "Add a bookmark for each file", true)],
         note: "Pages are joined in list order. Images become a page each. Drag rows to reorder.",
     }],
     run: |job| {
@@ -105,6 +221,28 @@ pub static MERGE_PDFS: BatchSpec = BatchSpec {
         }
         let out = job.work("out.pdf");
         unite(job, &parts, &out)?;
+        let mut merged = load(&out)?;
+        let mut entries = Vec::new();
+        let mut before = 0;
+        for (input, part) in job.inputs.iter().zip(&parts) {
+            let doc = load(part)?;
+            let mut inner = outline(&doc);
+            shift(&mut inner, before);
+            if job.opts.on("bookmarks") {
+                let title = input.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                entries.push(Entry { title, page: before, children: inner });
+            } else {
+                entries.append(&mut inner);
+            }
+            before += doc.get_pages().len();
+        }
+        if merged.get_pages().len() != before {
+            bail!("Some pages could not be merged");
+        }
+        if !entries.is_empty() {
+            set_outline(&mut merged, &entries)?;
+            merged.save(&out)?;
+        }
         Ok(vec![Output { path: out, name: format!("{}.pdf", name_or(job.opts.get("name"), "Merged")) }])
     },
 };
@@ -250,7 +388,7 @@ pub static PDF_TO_IMAGES: BatchSpec = BatchSpec {
     groups: &[Group {
         title: "",
         opts: &[
-            Opt::seg("format", "Format", &["PNG", "JPEG"], 0),
+            Opt::seg("format", "Format", &["PNG", "JPEG", "HEIC"], 0),
             Opt::menu("dpi", "Resolution", &["72 dpi", "150 dpi", "300 dpi", "600 dpi"], 1),
         ],
         note: "Every page becomes an image. 150 dpi suits screens, 300 dpi suits print.",
@@ -264,7 +402,23 @@ pub static PDF_TO_IMAGES: BatchSpec = BatchSpec {
                 .arg(&job.input().safe)
                 .arg(job.work("page")),
         )?;
-        super::numbered(job, "page-", if jpeg { "jpg" } else { "png" })
+        if job.opts.get("format") != "HEIC" {
+            return super::numbered(job, "page-", if jpeg { "jpg" } else { "png" });
+        }
+        let mut pages = super::numbered(job, "page-", "png")?;
+        let total = pages.len();
+        for (i, page) in pages.iter_mut().enumerate() {
+            let heic = page.path.with_extension("heic");
+            job.exec(Command::new("magick").arg(&page.path).args(["-background", "white", "-alpha", "remove", "-alpha", "off", "-quality", "90"]).arg(&heic))?;
+            if !heic.metadata().is_ok_and(|meta| meta.len() > 0) {
+                bail!("ImageMagick could not save HEIC. It needs the libheif package");
+            }
+            std::fs::remove_file(&page.path)?;
+            page.path = heic;
+            page.name = format!("{}heic", page.name.trim_end_matches("png"));
+            job.progress((i + 1) as f32 / total as f32);
+        }
+        Ok(pages)
     },
 };
 
@@ -312,6 +466,144 @@ pub static COMPRESS_PDF: BatchSpec = BatchSpec {
     },
 };
 
+pub static ADD_PASSWORD: BatchSpec = BatchSpec {
+    verb: "Add Password",
+    noun: "PDFs",
+    accepts: PDF,
+    combine: separate,
+    hero: Hero::Output,
+    workers: 2,
+    groups: &[
+        Group {
+            title: "",
+            opts: &[Opt::text("password", "Password", "", "Needed to open"), Opt::text("owner", "Owner password", "", "Optional")],
+            note: "Saves a copy that needs the password to open, with AES-256 encryption. There is no way to get it back if you forget it. The owner password lifts the limits below.",
+        },
+        Group {
+            title: "",
+            opts: &[Opt::toggle("print", "Allow printing", true), Opt::toggle("copy", "Allow copying text and images", true)],
+            note: "PDF readers are asked to respect these limits. Not all of them do.",
+        },
+    ],
+    run: |job| {
+        let (user, owner) = (job.opts.get("password"), job.opts.get("owner"));
+        if user.is_empty() {
+            bail!("Enter a password");
+        }
+        if user == owner {
+            bail!("The owner password needs to be different from the password");
+        }
+        if user.len() > 127 || owner.len() > 127 {
+            bail!("This password is too long. PDFs take up to 127 letters");
+        }
+        let mut doc = Document::load(&job.input().safe).context("could not read this PDF")?;
+        if doc.is_encrypted() {
+            bail!("This PDF already has a password. Use Remove Password first");
+        }
+        let pages = doc.get_pages().len();
+        if pages == 0 {
+            bail!("This PDF is damaged");
+        }
+        // Without an owner password nobody can lift the limits, so it gets one that nobody knows.
+        let owner = if owner.is_empty() { format!("{:032x}", rand::rng().random::<u128>()) } else { owner.to_string() };
+        encrypt(&mut doc, user, &owner, job.opts.on("print"), job.opts.on("copy"))?;
+        let out = job.work("out.pdf");
+        doc.save(&out)?;
+        // Another program has to agree before this counts as protected.
+        if job.exec(Command::new("pdfinfo").arg(&out)).is_ok() {
+            bail!("The copy could be opened without the password, so it was not saved");
+        }
+        let info = job.exec(Command::new("pdfinfo").args(["-upw", user]).arg(&out)).context("The copy could not be opened with the password, so it was not saved")?;
+        let count = info.lines().find_map(|line| line.strip_prefix("Pages:")).and_then(|count| count.trim().parse::<usize>().ok());
+        if count != Some(pages) || !info.contains("AES-256") {
+            bail!("The protected copy came out wrong, so it was not saved");
+        }
+        let text = |path: &Path, args: &[&str]| job.exec(Command::new("pdftotext").args(args).arg(path).arg("-"));
+        let first_page = |path: &Path, args: &[&str], name: &str| -> Result<Vec<u32>> {
+            job.exec(Command::new("pdftoppm").args(args).args(["-gray", "-r", "36", "-singlefile"]).arg(path).arg(job.work(name)))?;
+            ink(&std::fs::read(job.work(&format!("{name}.pgm")))?)
+        };
+        let (plain, unlock) = (&job.input().safe, ["-opw", owner.as_str()]);
+        let (before, after) = (first_page(plain, &[], "before")?, first_page(&out, &unlock, "after")?);
+        let changed: u32 = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b)).sum();
+        // Rounding moves some letters by a hair, so the pictures are only nearly the same.
+        if text(plain, &[])? != text(&out, &unlock)? || before.len() != after.len() || changed > before.iter().sum::<u32>() / 3 {
+            bail!("The protected copy came out wrong, so it was not saved");
+        }
+        Ok(pdf(job, out, " protected"))
+    },
+};
+
+/// How dark each part of a PGM picture is, in blocks of six by six pixels.
+fn ink(pgm: &[u8]) -> Result<Vec<u32>> {
+    let mut parts = pgm.splitn(4, |byte| byte.is_ascii_whitespace());
+    let mut next = || parts.next().and_then(|part| std::str::from_utf8(part).ok());
+    let (kind, width, height) = (next(), next().and_then(|n| n.parse::<usize>().ok()), next().and_then(|n| n.parse::<usize>().ok()));
+    let (Some("P5"), Some(width), Some(height)) = (kind, width, height) else { bail!("could not check the result") };
+    let pixels = pgm.len().checked_sub(width * height).map(|start| &pgm[start..]).context("could not check the result")?;
+    let columns = width.div_ceil(6);
+    let mut blocks = vec![0; columns * height.div_ceil(6)];
+    for (i, pixel) in pixels.iter().enumerate() {
+        blocks[i / width / 6 * columns + i % width / 6] += u32::from(255 - pixel);
+    }
+    Ok(blocks)
+}
+
+fn encrypt(doc: &mut Document, user: &str, owner: &str, print: bool, copy: bool) -> Result<()> {
+    let mut allowed = Permissions::COPYABLE_FOR_ACCESSIBILITY | Permissions::ANNOTABLE | Permissions::FILLABLE;
+    if print {
+        allowed |= Permissions::PRINTABLE | Permissions::PRINTABLE_IN_HIGH_QUALITY;
+    }
+    if copy {
+        allowed |= Permissions::COPYABLE;
+    }
+    if print && copy {
+        allowed |= Permissions::MODIFIABLE | Permissions::ASSEMBLABLE;
+    }
+    let mut key = [0u8; 32];
+    rand::rng().fill(&mut key);
+    // lopdf leaves the strings in a stream's dictionary as they are, but readers expect them encrypted.
+    for object in doc.objects.values_mut() {
+        if let Object::Stream(stream) = object
+            && !stream.dict.has_type(b"XRef")
+        {
+            for (_, value) in stream.dict.iter_mut() {
+                encrypt_strings(value, &key)?;
+            }
+        }
+    }
+    let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+    let state = EncryptionState::try_from(EncryptionVersion::V5 {
+        encrypt_metadata: true,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+        file_encryption_key: &key,
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: owner,
+        user_password: user,
+        permissions: allowed,
+    })
+    .map_err(|_| anyhow!("This password has characters that PDFs can’t use"))?;
+    doc.encrypt(&state).context("could not encrypt this PDF")?;
+    // Poppler needs the key length, which lopdf doesn't write.
+    let id = doc.trailer.get(b"Encrypt").and_then(Object::as_reference)?;
+    let dict = doc.get_object_mut(id)?.as_dict_mut()?;
+    dict.set("Length", 256);
+    dict.set("CF", dictionary! { "StdCF" => dictionary! { "Type" => "CryptFilter", "CFM" => "AESV3", "AuthEvent" => "DocOpen", "Length" => 32 } });
+    doc.version = "2.0".into();
+    Ok(())
+}
+
+fn encrypt_strings(object: &mut Object, key: &[u8]) -> Result<()> {
+    match object {
+        Object::String(text, _) => *text = Aes256CryptFilter.encrypt(key, text).map_err(|_| anyhow!("could not encrypt this PDF"))?,
+        Object::Array(items) => items.iter_mut().try_for_each(|item| encrypt_strings(item, key))?,
+        Object::Dictionary(dict) => dict.iter_mut().try_for_each(|(_, item)| encrypt_strings(item, key))?,
+        _ => {}
+    }
+    Ok(())
+}
+
 pub static REMOVE_PASSWORD: BatchSpec = BatchSpec {
     verb: "Unlock",
     noun: "PDFs",
@@ -339,9 +631,9 @@ pub static REMOVE_PASSWORD: BatchSpec = BatchSpec {
 };
 
 const LANGUAGES: &[Opt] = &[Opt::text("lang", "Language", "eng", "eng")];
-const LANGUAGE_NOTE: &str = "Three-letter codes, joined with + for several, like eng+deu. Each needs its tesseract-data package.";
+pub(super) const LANGUAGE_NOTE: &str = "Three-letter codes, joined with + for several, like eng+deu. Each needs its tesseract-data package.";
 
-fn check_language(job: &Job) -> Result<()> {
+pub(super) fn check_language(job: &Job) -> Result<()> {
     let installed = job.exec(Command::new("tesseract").arg("--list-langs"))?;
     let have: Vec<&str> = installed.lines().map(str::trim).collect();
     for lang in job.opts.get("lang").split('+').map(str::trim) {
@@ -434,7 +726,7 @@ pub static EXTRACT_TEXT: BatchSpec = BatchSpec {
 };
 
 /// Converts with LibreOffice, in a profile of its own so an open LibreOffice window doesn't get in the way.
-fn office(job: &Job, filter: &str, ext: &str, args: &[&str]) -> Result<Vec<Output>> {
+pub(super) fn office(job: &Job, input: &Path, filter: &str, ext: &str, args: &[&str]) -> Result<Vec<Output>> {
     let profile = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("toolshed/libreoffice");
     let profile = url::Url::from_directory_path(&profile).map_err(|()| anyhow!("bad cache folder"))?;
     job.exec(
@@ -444,9 +736,9 @@ fn office(job: &Job, filter: &str, ext: &str, args: &[&str]) -> Result<Vec<Outpu
             .args(args)
             .args(["--convert-to", filter, "--outdir"])
             .arg(job.work(""))
-            .arg(&job.input().safe),
+            .arg(input),
     )?;
-    let path = job.work(&format!("in0.{ext}"));
+    let path = job.work(&format!("{}.{ext}", input.file_stem().context("this file has no name")?.to_string_lossy()));
     if !path.exists() {
         bail!("LibreOffice could not convert this file");
     }
@@ -465,7 +757,7 @@ macro_rules! to_pdf {
             hero: Hero::Output,
             workers: 1,
             groups: &[Group { title: "", opts: &[], note: OFFICE_NOTE }],
-            run: |job| office(job, "pdf", "pdf", &[]),
+            run: |job| office(job, &job.input().safe, "pdf", "pdf", &[]),
         }
     };
 }
@@ -474,32 +766,83 @@ pub static WORD_TO_PDF: BatchSpec = to_pdf!("documents", &["docx", "doc", "odt",
 pub static SLIDES_TO_PDF: BatchSpec = to_pdf!("presentations", &["pptx", "ppt", "odp", "ppsx", "pps"]);
 pub static SHEETS_TO_PDF: BatchSpec = to_pdf!("spreadsheets", &["xlsx", "xls", "ods", "csv"]);
 
+/// LibreOffice's name for a format in the menu, and the extension.
+pub(super) fn word_filter(format: &str) -> (&'static str, &'static str) {
+    match format {
+        "OpenDocument (.odt)" => ("odt:writer8", "odt"),
+        "Rich Text (.rtf)" => ("rtf:Rich Text Format", "rtf"),
+        "Web Page (.html)" => ("html:HTML (StarWriter)", "html"),
+        "Markdown (.md)" => ("html:HTML (StarWriter)", "md"),
+        "Plain Text (.txt)" => ("txt:Text (encoded):UTF8", "txt"),
+        _ => ("docx:MS Word 2007 XML", "docx"),
+    }
+}
+
+/// Goes through LibreOffice's HTML. Images are put in a folder next to the text.
+fn to_markdown(job: &Job, args: &[&str]) -> Result<Vec<Output>> {
+    let name = format!("{}.md", job.stem());
+    // The input itself has this name when it is a web page, and LibreOffice would keep off it.
+    let page = office(job, &job.input().safe, "html:HTML (StarWriter)", "html", args)?.remove(0).path;
+    let mut markdown = convert::html_to_markdown(&String::from_utf8_lossy(&std::fs::read(&page)?))?;
+    let folder = job.work("result");
+    let images = folder.join("images");
+    let mut count = 0;
+    for entry in std::fs::read_dir(job.work(""))?.flatten() {
+        let old = format::file_name(&entry.path());
+        let ext = format::extension(&entry.path());
+        if entry.path().is_file() && ext != "html" && markdown.contains(&old) {
+            count += 1;
+            std::fs::create_dir_all(&images)?;
+            let new = format!("image {count}.{ext}").replace(' ', "-");
+            std::fs::rename(entry.path(), images.join(&new))?;
+            markdown = markdown.replace(&old, &format!("images/{new}"));
+        }
+    }
+    if markdown.trim().is_empty() {
+        bail!("There is no text in this document");
+    }
+    if count == 0 {
+        let out = job.work("out.md");
+        std::fs::write(&out, markdown)?;
+        return Ok(vec![Output { path: out, name }]);
+    }
+    std::fs::write(folder.join(name.replace('/', "_")), markdown)?;
+    Ok(vec![Output { path: folder, name: job.stem() }])
+}
+
 pub static CONVERT_DOCUMENTS: BatchSpec = BatchSpec {
     verb: "Convert",
     noun: "documents",
-    accepts: &["docx", "doc", "odt", "rtf", "txt", "html", "htm"],
+    accepts: &["docx", "doc", "odt", "rtf", "txt", "html", "htm", "md", "markdown"],
     combine: separate,
     hero: Hero::Output,
     workers: 1,
     groups: &[Group {
         title: "",
-        opts: &[Opt::menu("format", "Format", &["Word (.docx)", "OpenDocument (.odt)", "Rich Text (.rtf)", "Web Page (.html)", "Plain Text (.txt)"], 0)],
-        note: OFFICE_NOTE,
+        opts: &[Opt::menu("format", "Format", &["Word (.docx)", "OpenDocument (.odt)", "Rich Text (.rtf)", "Web Page (.html)", "Markdown (.md)", "Plain Text (.txt)"], 0)],
+        note: "Uses LibreOffice. The first file takes a few seconds while it starts. Markdown with images becomes a folder.",
     }],
     run: |job| {
-        let (filter, ext) = match job.opts.get("format") {
-            "OpenDocument (.odt)" => ("odt:writer8", "odt"),
-            "Rich Text (.rtf)" => ("rtf:Rich Text Format", "rtf"),
-            "Web Page (.html)" => ("html:HTML (StarWriter)", "html"),
-            "Plain Text (.txt)" => ("txt:Text (encoded):UTF8", "txt"),
-            _ => ("docx:MS Word 2007 XML", "docx"),
-        };
-        if job.ext() == ext {
-            bail!("This file is already a .{ext} file");
+        let format = job.opts.get("format");
+        let (filter, ext) = word_filter(format);
+        let from = job.ext();
+        if from == ext || (from == "htm" && ext == "html") || (convert::is_markdown(&from) && ext == "md") {
+            bail!("This file is already a .{from} file");
         }
         // Web pages open in a different editor unless told otherwise, and that one can't save documents.
-        let html = ["html", "htm"].contains(&job.ext().as_str());
-        office(job, filter, ext, if html { &["--infilter=HTML (StarWriter)"] } else { &[] })
+        const WEB: &[&str] = &["--infilter=HTML (StarWriter)"];
+        let web = ["html", "htm"].contains(&from.as_str());
+        if convert::is_markdown(&from) {
+            let (body, note) = convert::read_markdown(job)?;
+            job.note(note.unwrap_or_default());
+            let page = job.work("in0.html");
+            std::fs::write(&page, convert::markdown_page(&job.stem(), &body))?;
+            if ext == "html" {
+                return Ok(vec![Output { path: page, name: format!("{}.html", job.stem()) }]);
+            }
+            return office(job, &page, filter, ext, WEB);
+        }
+        if ext == "md" { to_markdown(job, if web { WEB } else { &[] }) } else { office(job, &job.input().safe, filter, ext, if web { WEB } else { &[] }) }
     },
 };
 
@@ -579,7 +922,44 @@ pub static ZIP: BatchSpec = BatchSpec {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_pages;
+    use super::*;
+
+    fn sample(pages: usize) -> Document {
+        let mut doc = Document::with_version("1.7");
+        let root = doc.new_object_id();
+        let kids: Vec<Object> = (0..pages).map(|i| {
+            let text = doc.add_object(lopdf::Stream::new(Dictionary::new(), format!("secret {i}").into_bytes()));
+            doc.add_object(dictionary! { "Type" => "Page", "Parent" => root, "Contents" => text, "MediaBox" => vec![0.into(), 0.into(), 9.into(), 9.into()] }).into()
+        }).collect();
+        doc.objects.insert(root, dictionary! { "Type" => "Pages", "Count" => pages as i64, "Kids" => kids }.into());
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
+        doc.trailer.set("Root", catalog);
+        doc
+    }
+
+    #[test]
+    fn bookmarks_survive() {
+        let entries = vec![
+            Entry { title: "Año (1)".into(), page: 0, children: vec![Entry { title: "Same".into(), page: 1, children: vec![] }, Entry { title: "Same".into(), page: 2, children: vec![] }] },
+            Entry { title: "End".into(), page: 2, children: vec![] },
+        ];
+        let mut doc = sample(3);
+        set_outline(&mut doc, &entries).unwrap();
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert_eq!(outline(&Document::load_mem(&bytes).unwrap()), entries);
+    }
+
+    #[test]
+    fn protected_pdfs_are_encrypted() {
+        let mut doc = sample(2);
+        encrypt(&mut doc, "pass", "owner", false, false).unwrap();
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert!(!bytes.windows(6).any(|part| part == b"secret"));
+        let opens = |password: &str| Document::load_mem(&bytes).unwrap().decrypt(password).is_ok();
+        assert!(opens("pass") && opens("owner") && !opens("wrong") && !opens(""));
+    }
 
     #[test]
     fn page_ranges() {

@@ -7,11 +7,12 @@ use super::shell::Shell;
 use super::widgets::{GAP, button, card, figure, icon, pill, shadow, small, title};
 use crate::catalog::{Category, TOOLS, Tool, find};
 use crate::format;
+use crate::i18n::{Label, tr, trf};
 use crate::store::Store;
 use crate::theme::{DISPLAY, Theme};
 
 /// Tools the big card on the home page goes through.
-const FEATURED: &[&str] = &["batch-rename", "compress-video", "storage", "qr-code", "merge-pdfs", "find-duplicates", "password", "keep-awake"];
+const FEATURED: &[&str] = &["batch-rename", "compress-video", "remove-background", "wifi", "redact-pdf", "storage", "transcribe", "beautify", "merge-pdfs", "keep-awake"];
 
 const ROW: f32 = 222.;
 
@@ -24,7 +25,7 @@ fn header(over: String, first: SharedString, second: &'static str, recent: Div, 
         .pb(px(24.))
         .child(
             div().flex_none().child(small(over, t.text_soft).text_size(px(13.))).child(
-                div().pt(px(4.)).flex().gap(px(8.)).child(title(first, 34.)).child(title(second, 34.).text_color(t.text_faint)),
+                div().pt(px(4.)).flex().gap(px(8.)).child(title(first, 34.)).child(title(tr(second), 34.).text_color(t.text_faint)),
             ),
         )
         .child(recent)
@@ -58,7 +59,7 @@ impl Shell {
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(div().size(px(20.)).flex().items_center().justify_center().rounded(px(6.)).border_1().border_color(t.card_border).child(icon(tool.icon, 11., t.text)))
-                    .child(tool.name)
+                    .child(tr(tool.name))
                     .on_click(cx.listener(move |this, _, window, cx| this.open(tool, window, cx)))
             }))
     }
@@ -80,11 +81,11 @@ impl Shell {
             .flex()
             .items_baseline()
             .gap(px(8.))
-            .child(title(category.name(), 18.).font_weight(FontWeight::SEMIBOLD))
+            .child(title(tr(category.name()), 18.).font_weight(FontWeight::SEMIBOLD))
             .child(small(format::count(category.tools().count(), "tool"), t.text_faint).text_size(px(13.)))
     }
 
-    fn link(&self, tool: &'static Tool, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn link(&self, tool: &'static Tool, name: &'static str, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let accent = t.accent_text;
         div()
             .id(tool.id)
@@ -93,7 +94,7 @@ impl Shell {
             .whitespace_nowrap()
             .cursor_pointer()
             .hover(move |s| s.text_color(accent))
-            .child(tool.short)
+            .child(tr(name))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.open(tool, window, cx);
@@ -106,9 +107,9 @@ impl Shell {
         let tools: Vec<_> = category.tools().collect();
         let fits = tools.len() <= columns * ROWS;
         let shown = if fits { tools.len() } else { columns * ROWS - 1 };
-        let mut cells: Vec<gpui::AnyElement> = tools[..shown].iter().map(|tool| self.link(tool, t, cx).into_any_element()).collect();
+        let mut cells: Vec<gpui::AnyElement> = tools[..shown].iter().map(|tool| self.link(tool, tool.short, t, cx).into_any_element()).collect();
         if !fits {
-            cells.push(small(format!("{} more", tools.len() - shown), t.text_soft).text_size(px(13.5)).line_height(px(23.)).font_weight(FontWeight::MEDIUM).into_any_element());
+            cells.push(small(trf("{} more", &[&(tools.len() - shown)]), t.text_soft).text_size(px(13.5)).line_height(px(23.)).font_weight(FontWeight::MEDIUM).into_any_element());
         }
         let mut row = div().pt(px(9.)).flex().gap(px(28.));
         let mut cells = cells.into_iter().peekable();
@@ -144,8 +145,8 @@ impl Shell {
                     .child(small("Try this", t.text_soft).text_size(px(13.)).font_weight(FontWeight::MEDIUM))
                     .child(div().flex().gap(px(6.)).child(arrow("previous", "chevron-left").on_click(step(-1))).child(arrow("next", "chevron-right").on_click(step(1)))),
             )
-            .child(title(tool.name, 29.).pt(px(12.)))
-            .child(div().pt(px(4.)).pb(px(14.)).text_size(px(13.5)).line_height(px(18.)).h(px(54.)).text_color(t.text_soft).line_clamp(2).text_ellipsis().child(tool.blurb))
+            .child(title(tr(tool.name), 29.).pt(px(12.)))
+            .child(div().pt(px(4.)).pb(px(14.)).text_size(px(13.5)).line_height(px(18.)).h(px(54.)).text_color(t.text_soft).line_clamp(2).text_ellipsis().child(tr(tool.blurb)))
             .child(div().flex_1().min_h(px(0.)).flex().items_center().justify_center().rounded(px(18.)).bg(t.inset).overflow_hidden().child(picture))
             .child(
                 div()
@@ -154,8 +155,8 @@ impl Shell {
                     .items_center()
                     .gap(px(10.))
                     .child(div().size(px(30.)).flex().items_center().justify_center().rounded(px(8.)).border_1().border_color(t.card_border).child(icon(tool.icon, 15., t.text)))
-                    .child(div().flex_1().text_size(px(13.5)).text_color(t.text_soft).child(tool.category.name()))
-                    .child(button("open-featured", format!("Open {}", tool.name)).primary().on_click(cx.listener(move |this, _, window, cx| this.open(tool, window, cx)))),
+                    .child(div().flex_1().text_size(px(13.5)).text_color(t.text_soft).child(tr(tool.category.name())))
+                    .child(button("open-featured", trf("Open {}", &[&tr(tool.name)])).primary().on_click(cx.listener(move |this, _, window, cx| this.open(tool, window, cx)))),
             )
     }
 
@@ -171,7 +172,7 @@ impl Shell {
             .flex_col()
             .child(div().flex().items_center().gap(px(7.)).child(icon("zap", 14., t.green)).child(small("This week", t.green).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)))
             .child(figure(number, unit, 40., t).pt(px(6.)))
-            .child(small(if files == 0 { "saved so far. Compress something.".into() } else { format!("saved on {}", format::count(files as usize, "file")) }, t.text_soft).text_size(px(13.)).pt(px(6.)))
+            .child(small(if files == 0 { tr("saved so far. Compress something.").to_string() } else { trf("saved on {}", &[&format::count(files as usize, "file")]) }, t.text_soft).text_size(px(13.)).pt(px(6.)))
             .child(div().flex_1().flex().items_end().justify_between().px(px(6.)).children(week.into_iter().map(|(date, day)| {
                 let share = day.bytes as f32 / most as f32;
                 div()
@@ -196,11 +197,11 @@ impl Shell {
                     .flex()
                     .items_baseline()
                     .gap(px(8.))
-                    .child(title("Favorites", 18.).font_weight(FontWeight::SEMIBOLD))
+                    .child(title(tr("Favorites"), 18.).font_weight(FontWeight::SEMIBOLD))
                     .when(count > 0, |d| d.child(small(count.to_string(), t.text_faint).text_size(px(13.)))),
             )
             .child(div().pt(px(6.)).children(favorites.into_iter().take(6).map(|tool| {
-                self.link(tool, t, cx)
+                self.link(tool, tool.name, t, cx)
             })))
             .when(count == 0, |d| d.child(small("Click the star next to a tool’s name to keep it here.", t.text_soft).text_size(px(13.)).line_height(px(18.)).pt(px(4.))))
     }
@@ -217,7 +218,7 @@ impl Shell {
             .overflow_hidden()
             .cursor_pointer()
             .child(div().flex_1().min_h(px(0.)).flex().items_center().justify_center().child(art::draw(tool, true, t)))
-            .child(title(tool.name, 16.).font_weight(FontWeight::SEMIBOLD).pt(px(8.)))
+            .child(title(tr(tool.name), 16.).font_weight(FontWeight::SEMIBOLD).pt(px(8.)))
             .child(small(tool.blurb, t.text_soft).text_size(px(12.5)).line_height(px(16.)).pt(px(3.)).line_clamp(2).text_ellipsis())
             .on_click(cx.listener(move |this, _, window, cx| this.open(tool, window, cx)))
     }
@@ -259,7 +260,7 @@ impl Shell {
             .overflow_hidden()
             .hover(move |s| s.bg(hover))
             .child(icon(tool.icon, 15., color))
-            .child(tool.short)
+            .child(tr(tool.short))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.open(tool, window, cx);
@@ -286,7 +287,7 @@ impl Shell {
         let video = self
             .category_card(Category::Video, t, cx)
             .child(Self::category_title(Category::Video, t))
-            .child(self.links(Category::Video, 2, t, cx))
+            .child(self.links(Category::Video, 3, t, cx))
             .child(div().absolute().top(px(23.)).right(px(19.)).flex().gap(px(4.)).children([1., 0.75, 0.5].map(|a| div().w(px(22.)).h(px(15.)).rounded(px(4.)).bg(t.selected.opacity(a)).when(!t.dark, |d| d.bg(t.text_faint.opacity(a))))));
         let text = self
             .category_card(Category::Text, t, cx)
@@ -297,7 +298,7 @@ impl Shell {
             .child(Self::corner_icon("sparkles", t))
             .child(div().flex_1())
             .child(div().grid().grid_cols(2).gap(px(10.)).children(
-                Category::Text.tools().chain(find("unicode")).zip([t.accent, t.orange, t.purple, t.teal]).map(|(tool, color)| self.card_button(tool, color, t, cx)).collect::<Vec<_>>(),
+                ["transcribe", "summarize", "extract-text", "capture-text"].into_iter().filter_map(find).zip([t.accent, t.orange, t.purple, t.teal]).map(|(tool, color)| self.card_button(tool, color, t, cx)).collect::<Vec<_>>(),
             ));
         let audio = self
             .category_card(Category::Audio, t, cx)
@@ -307,14 +308,14 @@ impl Shell {
             .child(div().flex_1())
             .child(Self::category_title(Category::Audio, t))
             .child(div().pt(px(8.)).flex().flex_wrap().gap(px(6.)).children(Category::Audio.tools().map(|tool| {
-                self.link(tool, t, cx).px(px(8.)).line_height(px(20.)).text_size(px(12.5)).rounded_full().bg(t.inset).text_color(t.text_soft)
+                self.link(tool, tool.short, t, cx).px(px(8.)).line_height(px(20.)).text_size(px(12.5)).rounded_full().bg(t.inset).text_color(t.text_soft)
             }).collect::<Vec<_>>()));
         let developer = self
             .category_card(Category::Developer, t, cx)
             .flex()
             .flex_col()
             .child(Self::category_title(Category::Developer, t))
-            .child(small("Format, decode, hash and compare. Offline and instant.", t.text_soft).text_size(px(13.)).pt(px(3.)))
+            .child(small("Format, decode, hash and compare.", t.text_soft).text_size(px(13.)).pt(px(3.)))
             .child(Self::corner_icon("code", t))
             .child(div().flex_1())
             .child(div().grid().grid_cols(5).gap(px(10.)).children(
@@ -329,7 +330,7 @@ impl Shell {
             .child(Self::corner_icon("monitor", t))
             .child(div().flex_1())
             .child(div().grid().grid_cols(2).gap(px(10.)).children(
-                Category::Linux.tools().chain(find("find-duplicates")).zip(colors).map(|(tool, color)| self.card_button(tool, color, t, cx)).collect::<Vec<_>>(),
+                Category::Linux.tools().zip(colors).map(|(tool, color)| self.card_button(tool, color, t, cx)).collect::<Vec<_>>(),
             ));
 
         let cell = |cols: u16| div().col_span(cols).h(px(ROW)).min_w(px(0.));
@@ -345,7 +346,7 @@ impl Shell {
             .child(cell(1).child(self.week_card(t, cx)))
             .child(cell(1).child(self.favorites_card(t, cx)))
             .child(cell(1).child(self.tool_tile("compress-video", t, cx)))
-            .child(cell(1).child(self.tool_tile("merge-pdfs", t, cx)))
+            .child(cell(1).child(self.tool_tile("remove-background", t, cx)))
             .child(cell(2).child(text))
             .child(cell(2).child(video))
             .child(cell(2).child(images))
@@ -358,7 +359,7 @@ impl Shell {
             .when(!tight, |d| d.child(cell(1).child(self.tool_tile("hash", t, cx))).child(cell(1).child(self.tool_tile("password", t, cx))));
 
         let recent = self.recent(t, cx);
-        div().id("home").size_full().overflow_y_scroll().p(px(28.)).pt(px(20.)).child(header(format!("{} tools", TOOLS.len()), "Every tool,".into(), "right on your machine.", recent, t)).child(grid)
+        div().id("home").size_full().overflow_y_scroll().p(px(28.)).pt(px(20.)).child(header(format::count(TOOLS.len(), "tool"), tr("Every tool,"), "right on your machine.", recent, t)).child(grid)
     }
 
     pub fn category_page(&mut self, category: Category, window: &Window, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -371,7 +372,7 @@ impl Shell {
             .overflow_y_scroll()
             .p(px(28.))
             .pt(px(20.))
-            .child(header(format!("{} · {}", format::count(count, "tool"), category.blurb()), category.name().into(), "", recent, t))
+            .child(header(format!("{} · {}", format::count(count, "tool"), tr(category.blurb())), tr(category.name()), "", recent, t))
             .child(div().grid().grid_cols(columns).gap(GAP).children(category.tools().map(|tool| {
                 card(t)
                     .id(tool.id)
@@ -386,7 +387,7 @@ impl Shell {
                         move |s| s.border_color(edge)
                     })
                     .child(div().h(px(158.)).flex_none().flex().items_center().justify_center().overflow_hidden().rounded(px(18.)).bg(t.inset).child(art::draw(tool, false, t)))
-                    .child(div().px(px(6.)).pt(px(12.)).font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).text_size(px(15.5)).line_height(px(19.)).child(tool.name))
+                    .child(div().px(px(6.)).pt(px(12.)).font_family(DISPLAY).font_weight(FontWeight::SEMIBOLD).text_size(px(15.5)).line_height(px(19.)).child(tr(tool.name)))
                     .child(small(tool.blurb, t.text_soft).px(px(6.)).pt(px(4.)).text_size(px(12.5)).line_clamp(2).text_ellipsis())
                     .on_click(cx.listener(move |this, _, window, cx| this.open(tool, window, cx)))
             }).collect::<Vec<_>>()))
@@ -404,8 +405,8 @@ pub fn tool_header(tool: &'static Tool, t: &Theme, cx: &gpui::App) -> Div {
         .pb(px(17.))
         .child(div().size(px(42.)).flex_none().flex().items_center().justify_center().rounded(px(11.)).bg(t.card).shadow(shadow(t, 1., 5.)).child(icon(tool.icon, 21., t.text)))
         .child(
-            div().min_w(px(0.)).child(small(format!("{} · {}", tool.category.name(), tool.blurb), t.text_soft).truncate()).child(
-                div().flex().items_center().gap(px(11.)).pt(px(2.)).child(title(tool.name, 27.)).child(
+            div().min_w(px(0.)).child(small(format!("{} · {}", tr(tool.category.name()), tr(tool.blurb)), t.text_soft).truncate()).child(
+                div().flex().items_center().gap(px(11.)).pt(px(2.)).child(title(tr(tool.name), 27.)).child(
                     div()
                         .id("star")
                         .cursor_pointer()
@@ -423,13 +424,13 @@ pub fn tool_page(tool: &'static Tool, t: &Theme, cx: &gpui::App) -> Div {
 }
 
 /// A hint in the middle of an empty card.
-pub fn empty_state(name: &str, heading: impl Into<SharedString>, note: impl Into<SharedString>, t: &Theme) -> Div {
+pub fn empty_state(name: &str, heading: impl Label, note: impl Label, t: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
         .items_center()
         .gap(px(9.))
         .child(div().size(px(64.)).flex().items_center().justify_center().rounded(px(18.)).bg(t.accent_soft).child(icon(name, 31., t.accent_text)))
-        .child(title(heading, 19.).pt(px(7.)))
-        .child(div().max_w(px(440.)).text_center().text_size(px(13.)).line_height(px(17.)).text_color(t.text_soft).child(note.into()))
+        .child(title(heading.label(), 19.).pt(px(7.)))
+        .child(div().max_w(px(440.)).text_center().text_size(px(13.)).line_height(px(17.)).text_color(t.text_soft).child(note.label()))
 }

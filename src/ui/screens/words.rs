@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use gpui::{Context, Entity, ExternalPaths, FontWeight, IntoElement, Window, div, prelude::*, px};
 
 use crate::catalog::Tool;
+use crate::drafts;
 use crate::format;
 use crate::theme::theme;
 use crate::tools::text::{Counts, count_words};
@@ -22,6 +23,8 @@ impl WordsView {
         let editor = cx.new(|cx| Editor::new(Mode::Area, "Type or paste text, or drop a text file", cx));
         cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
             if let EditorEvent::Changed = event {
+                let text = this.editor.read(cx).text().to_string();
+                drafts::note("words", &text, cx);
                 this.count(cx);
             }
         })
@@ -29,6 +32,8 @@ impl WordsView {
         let mut view = Self { tool, editor, counts: count_words("") };
         if let Some(file) = file {
             view.open(file, cx);
+        } else if let Some(text) = drafts::load("words", cx) {
+            view.set(&text, cx);
         }
         view
     }

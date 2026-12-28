@@ -10,9 +10,12 @@ use gpui::{
 
 use super::home::{empty_state, tool_page};
 use super::options_panel::OptionsPanel;
+use super::page_picker::PagePicker;
+use super::timeline::Timeline;
 use super::widgets::{GAP, SIDEBAR, bar, button, card, figure, heading, icon, pick_paths, pill, shadow, small, soft_card, toast_error};
 use crate::catalog::Tool;
 use crate::format;
+use crate::i18n::{tr, trf};
 use crate::jobs::{self, BatchSpec, Cancel, Event, Hero};
 use crate::store::Store;
 use crate::theme::{Theme, theme};
@@ -20,7 +23,7 @@ use crate::theme::{Theme, theme};
 enum State {
     Waiting,
     Working(f32),
-    Done(u64),
+    Done(u64, SharedString),
     /// Went into a combined result with the first file.
     Joined,
     Failed(SharedString),
@@ -50,7 +53,15 @@ pub struct BatchView {
     /// Whether the last run made one result from everything.
     combined: bool,
     making_thumbs: bool,
+    /// Shown by the trimming tools for the selected file.
+    timeline: Option<Entity<Timeline>>,
+    /// Shown by the tools that work on pages, for a single PDF.
+    pages: Option<Entity<PagePicker>>,
+    selected: Option<PathBuf>,
 }
+
+/// Tools with `start` and `end` options for the whole file.
+const WITH_TIMELINE: [&str; 2] = ["trim-video", "trim-audio"];
 
 struct DragRow {
     ix: usize,
@@ -113,7 +124,9 @@ impl BatchView {
     pub fn new(tool: &'static Tool, spec: &'static BatchSpec, files: Vec<PathBuf>, cx: &mut Context<Self>) -> Self {
         let options = cx.new(|cx| OptionsPanel::new("Options", "Applies to every file in this batch.", spec.groups, cx));
         cx.observe(&options, |_, _, cx| cx.notify()).detach();
-        let mut view = Self { tool, spec, options, files: Vec::new(), phase: Phase::Idle, folder: None, combined: false, making_thumbs: false };
+        let timeline = WITH_TIMELINE.contains(&tool.id).then(|| cx.new(|cx| Timeline::new(options.clone(), cx)));
+        let pages = PagePicker::for_tool(tool.id, &options, cx);
+        let mut view = Self { tool, spec, options, files: Vec::new(), phase: Phase::Idle, folder: None, combined: false, making_thumbs: false, timeline, pages, selected: None };
         if !files.is_empty() {
             view.add(files, cx);
         }
@@ -124,7 +137,7 @@ impl BatchView {
         matches!(self.phase, Phase::Running(_))
     }
 
-    fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.running() {
             toast_error("Wait for this run to finish before adding files", cx);
             return;
@@ -140,7 +153,7 @@ impl BatchView {
                     return;
                 }
                 if found.is_empty() {
-                    toast_error(format!("{} works with {}", this.tool.name, this.spec.noun), cx);
+                    toast_error(trf("{} works with {}", &[&tr(this.tool.name), &tr(this.spec.noun)]), cx);
                 }
                 for (size, path) in found {
                     if !this.files.iter().any(|file| file.path == path) {
@@ -151,10 +164,23 @@ impl BatchView {
                     this.reset();
                 }
                 this.make_thumbs(cx);
+                this.select(this.selected.clone(), cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Selects a file for the timeline, or the first one when that file is gone.
+    fn select(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(pages) = &self.pages {
+            let only = if let [file] = &self.files[..] { Some(file.path.clone()) } else { None };
+            pages.update(cx, |pages, cx| pages.show(only, cx));
+        }
+        let Some(timeline) = &self.timeline else { return };
+        self.selected = path.filter(|path| self.files.iter().any(|file| file.path == *path)).or_else(|| self.files.first().map(|file| file.path.clone()));
+        timeline.update(cx, |timeline, cx| timeline.show(self.selected.clone(), cx));
+        cx.notify();
     }
 
     fn reset(&mut self) {
@@ -231,7 +257,7 @@ impl BatchView {
             Event::Progress(_, fraction) => rows.iter_mut().for_each(|file| file.state = State::Working(fraction)),
             Event::Finished(_, Ok(done)) => {
                 for (i, file) in rows.iter_mut().enumerate() {
-                    file.state = if i == 0 { State::Done(done.bytes) } else { State::Joined };
+                    file.state = if i == 0 { State::Done(done.bytes, done.note.clone().into()) } else { State::Joined };
                 }
                 let before = rows[0].size;
                 if self.spec.hero == Hero::Saved && done.bytes < before {
@@ -249,14 +275,14 @@ impl BatchView {
         let stopped = matches!(&self.phase, Phase::Running(cancel) if cancel.stopped());
         self.phase = Phase::Finished { stopped };
         for file in &mut self.files {
-            if stopped && !matches!(file.state, State::Done(_) | State::Joined) {
+            if stopped && !matches!(file.state, State::Done(..) | State::Joined) {
                 file.state = State::Waiting;
             }
         }
         if cx.active_window().is_none() && !stopped {
             let failed = self.files.iter().filter(|file| matches!(file.state, State::Failed(_))).count();
-            let text = if failed == 0 { format!("{} done", format::count(self.files.len(), "file")) } else { format!("{} failed", format::count(failed, "file")) };
-            let _ = Command::new("notify-send").args(["--app-name=Toolshed", self.tool.name, &text]).spawn().map(|mut child| std::thread::spawn(move || child.wait()));
+            let text = if failed == 0 { trf("{} done", &[&format::count(self.files.len(), "file")]) } else { trf("{} failed", &[&format::count(failed, "file")]) };
+            let _ = Command::new("notify-send").args(["--app-name=Toolshed", &tr(self.tool.name), &text]).spawn().map(|mut child| std::thread::spawn(move || child.wait()));
         }
         cx.notify();
     }
@@ -272,7 +298,7 @@ impl BatchView {
         let (mut before, mut after, mut last) = (0, 0, None);
         for file in &self.files {
             match file.state {
-                State::Done(bytes) => {
+                State::Done(bytes, _) => {
                     before += file.size;
                     after += bytes;
                     last = Some((file, bytes));
@@ -293,25 +319,28 @@ impl BatchView {
         let line = |text: SharedString| div().text_size(px(13.)).truncate().child(text);
         let story = match (last, &self.phase) {
             _ if !failed.is_empty() => div().child(line(format!("{}: {}", format::file_name(&failed[0].0.path), failed[0].1).into()).font_weight(FontWeight::MEDIUM).text_color(t.orange)).child(
-                small(if failed.len() > 1 { format!("{} failed. Hover a row to see why.", format::count(failed.len(), "file")) } else { "The original is unchanged.".into() }, t.text_soft).pt(px(4.)),
+                small(if failed.len() > 1 { trf("{} failed. Hover a row to see why.", &[&format::count(failed.len(), "file")]) } else { tr("The original is unchanged.").to_string() }, t.text_soft).pt(px(4.)),
             ),
             (Some((file, bytes)), phase) => {
                 let text = if self.combined {
-                    format!("{} became one of {}.", format::count(self.files.len(), "file"), format::size(bytes))
+                    trf("{} became one of {}.", &[&format::count(self.files.len(), "file"), &format::size(bytes)])
                 } else {
-                    format!("{} went from {} to {}.", format::file_name(&file.path), format::size(file.size), format::size(bytes))
+                    trf("{} went from {} to {}.", &[&format::file_name(&file.path), &format::size(file.size), &format::size(bytes)])
                 };
                 let note = match phase {
-                    Phase::Running(_) => "Working on the next one.",
-                    Phase::Finished { stopped: true } => "Stopped before the end.",
-                    _ => "Every file is done.",
+                    Phase::Running(_) => tr("Working on the next one."),
+                    Phase::Finished { stopped: true } => tr("Stopped before the end."),
+                    _ => match &file.state {
+                        State::Done(_, note) if !note.is_empty() && (self.combined || self.files.len() == 1) => note.clone(),
+                        _ => tr("Every file is done."),
+                    },
                 };
                 div().child(line(text.into()).font_weight(FontWeight::MEDIUM)).child(small(note, t.text_soft).pt(px(4.)))
             }
-            (None, Phase::Running(_)) => div().child(line("Working…".into())).child(small("You can open another tool. This keeps going.", t.text_soft).pt(px(4.))),
+            (None, Phase::Running(_)) => div().child(line(tr("Working…"))).child(small("You can open another tool. This keeps going.", t.text_soft).pt(px(4.))),
             (None, _) => div()
-                .child(line(format!("{} to work on.", format::count(self.files.len(), if self.spec.accepts.is_empty() { "item" } else { "file" })).into()).font_weight(FontWeight::MEDIUM))
-                .child(small(format!("Check the options, then press {}.", self.spec.verb), t.text_soft).pt(px(4.))),
+                .child(line(trf("{} to work on.", &[&format::count(self.files.len(), if self.spec.accepts.is_empty() { "item" } else { "file" })]).into()).font_weight(FontWeight::MEDIUM))
+                .child(small(trf("Check the options, then press {}.", &[&tr(self.spec.verb)]), t.text_soft).pt(px(4.))),
         };
         let compare = started.then(|| {
             let most = before.max(after).max(1) as f32;
@@ -327,9 +356,9 @@ impl BatchView {
                 .child(bar(after as f32 / most, if saved { t.green } else { t.accent }, t.inset))
                 .when(before > 0 && change.abs() >= 0.5, |d| {
                     d.child(div().pt(px(10.)).flex().justify_end().child(if change <= 0. {
-                        pill(format!("−{:.0}% smaller", -change), t.green, white())
+                        pill(trf("−{}% smaller", &[&format!("{:.0}", -change)]), t.green, white())
                     } else {
-                        pill(format!("+{change:.0}% larger"), t.orange, white())
+                        pill(trf("+{}% larger", &[&format!("{change:.0}")]), t.orange, white())
                     }))
                 })
         });
@@ -356,23 +385,23 @@ impl BatchView {
 
     fn batch_card(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let total = self.files.len();
-        let done = self.files.iter().filter(|file| matches!(file.state, State::Done(_) | State::Joined)).count();
+        let done = self.files.iter().filter(|file| matches!(file.state, State::Done(..) | State::Joined)).count();
         let failed = self.files.iter().filter(|file| matches!(file.state, State::Failed(_))).count();
         let finished = matches!(self.phase, Phase::Finished { .. });
         let root = format::file_name(&Store::get(cx).output_root());
         let status = match &self.phase {
-            Phase::Idle => format!("Saves to {root}"),
-            Phase::Running(_) => "Working…".into(),
-            Phase::Finished { stopped: true } => "Stopped".into(),
-            Phase::Finished { .. } if failed > 0 => format!("{failed} failed"),
-            Phase::Finished { .. } => format!("All done · {root}"),
+            Phase::Idle => trf("Saves to {}", &[&root]),
+            Phase::Running(_) => tr("Working…").to_string(),
+            Phase::Finished { stopped: true } => tr("Stopped").to_string(),
+            Phase::Finished { .. } if failed > 0 => trf("{} failed", &[&failed]),
+            Phase::Finished { .. } => trf("All done · {}", &[&root]),
         };
         // One bar per file while they fit, else a single one.
         let shown: Vec<(f32, gpui::Hsla)> = if total <= 12 {
             self.files.iter().map(|file| match file.state {
                 State::Waiting => (0., t.green),
                 State::Working(fraction) => (fraction.max(0.03), t.accent),
-                State::Done(_) | State::Joined => (1., t.green),
+                State::Done(..) | State::Joined => (1., t.green),
                 State::Failed(_) => (1., t.orange),
             }).collect()
         } else {
@@ -391,7 +420,7 @@ impl BatchView {
             .flex()
             .flex_col()
             .child(small("Batch", t.text_soft).font_weight(FontWeight::MEDIUM))
-            .child(figure(done.to_string(), format!("of {total}"), 44., t).pt(px(8.)))
+            .child(figure(done.to_string(), trf("of {}", &[&total]), 44., t).pt(px(8.)))
             .child(small(status, t.text_soft).text_size(px(12.5)).pt(px(9.)))
             .child(div().flex_1())
             .child(div().flex().gap(px(5.)).children(shown.into_iter().map(|(fraction, color)| {
@@ -424,7 +453,7 @@ impl BatchView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(path.clone()).max_w(px(40.)).max_h(px(40.)).rounded(px(4.)).object_fit(ObjectFit::Contain))
+                .child(img(path.clone()).max_w(px(40.)).max_h(px(40.)).rounded(px(4.)).border_1().border_color(t.separator).object_fit(ObjectFit::Contain))
                 .into_any_element(),
             _ => {
                 let symbol = if file.path.is_dir() { "folder" } else { "file" };
@@ -435,8 +464,12 @@ impl BatchView {
         let mut badge = None;
         let mut why = None;
         match &file.state {
-            State::Done(bytes) => {
+            State::Done(bytes, note) => {
                 detail = detail.child(icon("arrow-right", 11., t.text_soft)).child(small(format::size(*bytes), t.text));
+                if !note.is_empty() {
+                    detail = detail.child(small(format!("· {note}"), t.text_soft).truncate());
+                    why = Some(note.clone());
+                }
                 let change = (*bytes as f32 / file.size.max(1) as f32 - 1.) * 100.;
                 badge = Some(if self.spec.hero == Hero::Saved && file.size > 0 {
                     if change < 0.5 { pill(format!("−{:.0}%", (-change).max(0.)), t.green, white()) } else { pill(format!("+{change:.0}%"), t.orange, white()) }
@@ -454,8 +487,12 @@ impl BatchView {
             State::Waiting => {}
         }
         let accent = t.accent_soft;
+        let selected = self.files.len() > 1 && self.selected.as_ref() == Some(&file.path);
+        let path = file.path.clone();
         div()
             .id(("file", ix))
+            .when(self.timeline.is_some(), |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.select(Some(path.clone()), cx))))
+            .when(selected, |d| d.bg(accent).rounded(px(10.)))
             .group("row")
             .h(px(56.))
             .w_full()
@@ -489,6 +526,7 @@ impl BatchView {
                                         if this.files.is_empty() {
                                             this.phase = Phase::Idle;
                                         }
+                                        this.select(this.selected.clone(), cx);
                                         cx.notify();
                                     }
                                 })),
@@ -536,6 +574,7 @@ impl BatchView {
                     .child(button("clear", "Clear").disabled(locked).on_click(cx.listener(|this, _, _, cx| {
                         this.files.clear();
                         this.phase = Phase::Idle;
+                        this.select(None, cx);
                         cx.notify();
                     }))),
             )
@@ -549,9 +588,9 @@ impl BatchView {
     }
 
     fn drop_zone(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let kinds = if self.spec.accepts.is_empty() { "Any file or folder.".to_string() } else { format!("Works with {}.", self.spec.accepts.iter().map(|ext| ext.to_uppercase()).collect::<Vec<_>>().join(", ")) };
+        let kinds = if self.spec.accepts.is_empty() { tr("Any file or folder.").to_string() } else { trf("Works with {}.", &[&self.spec.accepts.iter().map(|ext| ext.to_uppercase()).collect::<Vec<_>>().join(", ")]) };
         card(t).flex_1().flex().items_center().justify_center().child(
-            empty_state(self.tool.icon, format!("Drop {} here", self.spec.noun), format!("One file, hundreds, or a whole folder. {kinds}"), t).child(
+            empty_state(self.tool.icon, trf("Drop {} here", &[&tr(self.spec.noun)]), format!("{} {kinds}", tr("One file, hundreds, or a whole folder.")), t).child(
                 div()
                     .pt(px(8.))
                     .flex()
@@ -573,6 +612,7 @@ impl Render for BatchView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let accent = t.accent;
+        let pages = self.pages.clone().filter(|pages| pages.read(cx).ready());
         let main = if self.files.is_empty() {
             div().flex_1().min_w(px(0.)).flex().child(self.drop_zone(&t, cx))
         } else {
@@ -583,7 +623,9 @@ impl Render for BatchView {
                 .flex_col()
                 .gap(GAP)
                 .child(div().h(px(194.)).flex_none().flex().gap(GAP).child(self.hero(&t)).child(self.batch_card(&t, cx)))
-                .child(self.file_list(&t, cx))
+                .children(self.timeline.clone())
+                .children(pages.clone())
+                .child(if pages.is_some() { div().h(px(130.)).flex_none().flex().flex_col().child(self.file_list(&t, cx)) } else { div().flex_1().min_h(px(0.)).flex().flex_col().child(self.file_list(&t, cx)) })
         };
         tool_page(self.tool, &t, cx)
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(accent))

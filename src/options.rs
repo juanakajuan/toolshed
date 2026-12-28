@@ -10,6 +10,8 @@ pub enum Control {
     Menu(&'static [&'static str], usize),
     Toggle(bool),
     Text { default: &'static str, placeholder: &'static str },
+    /// A file picked with the desktop's dialog. The value is its path, empty for none.
+    File(&'static [&'static str]),
 }
 
 pub struct Opt {
@@ -44,6 +46,11 @@ impl Opt {
         Self::new(key, label, Control::Text { default, placeholder })
     }
 
+    /// `accepts` lists lowercase extensions. Empty means any file.
+    pub const fn file(key: &'static str, label: &'static str, accepts: &'static [&'static str]) -> Self {
+        Self::new(key, label, Control::File(accepts))
+    }
+
     /// Shows this option only while the condition holds.
     pub const fn when(mut self, visible: fn(&Opts) -> bool) -> Self {
         self.visible = visible;
@@ -55,6 +62,7 @@ impl Opt {
             Control::Segmented(choices, ix) | Control::Menu(choices, ix) => choices[*ix].to_string(),
             Control::Toggle(on) => on.to_string(),
             Control::Text { default, .. } => default.to_string(),
+            Control::File(_) => String::new(),
         }
     }
 }

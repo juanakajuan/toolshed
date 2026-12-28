@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use super::image_ext;
 use crate::jobs::{BatchSpec, Hero, Job, Output, separate};
@@ -28,7 +28,7 @@ fn save(job: &Job, mut cmd: Command, ext: &str, suffix: &str) -> Result<Vec<Outp
 }
 
 /// Drops everything but the color profile, which the colors depend on.
-fn strip(cmd: &mut Command) {
+pub fn strip(cmd: &mut Command) {
     cmd.args(["+profile", "!icc,*", "+set", "comment", "-define", "png:exclude-chunks=date,tIME,tEXt,zTXt,iTXt,eXIf"]);
 }
 
@@ -205,65 +205,6 @@ pub static REMOVE_METADATA: BatchSpec = BatchSpec {
     run: |job| {
         let mut cmd = read(job);
         strip(&mut cmd);
-        save(job, cmd, &job.ext(), "")
-    },
-};
-
-pub static WATERMARK: BatchSpec = BatchSpec {
-    verb: "Add Watermark",
-    noun: "images",
-    accepts: IMAGES,
-    combine: separate,
-    hero: Hero::Output,
-    workers: WORKERS,
-    groups: &[Group {
-        title: "",
-        opts: &[
-            Opt::text("text", "Text", "", "© Your Name"),
-            Opt::menu("place", "Position", &["Bottom right", "Bottom left", "Top right", "Top left", "Center"], 0),
-            Opt::seg("size", "Size", &["Small", "Medium", "Large"], 1),
-            Opt::seg("color", "Color", &["White", "Black"], 0),
-            Opt::menu("opacity", "Opacity", &["25%", "50%", "75%", "100%"], 1),
-        ],
-        note: "The size follows the width of each image.",
-    }],
-    run: |job| {
-        let opts = job.opts;
-        let text = opts.get("text").trim();
-        if text.is_empty() {
-            bail!("Enter the watermark text");
-        }
-        let width: f64 = job
-            .exec(Command::new("magick").arg(&job.input().safe).args(["-auto-orient", "-format", "%w\n", "info:"]))?
-            .lines()
-            .next()
-            .and_then(|line| line.trim().parse().ok())
-            .context("could not read the image size")?;
-        let points = width
-            * match opts.get("size") {
-                "Small" => 0.022,
-                "Large" => 0.07,
-                _ => 0.038,
-            };
-        let gravity = match opts.get("place") {
-            "Bottom left" => "southwest",
-            "Top right" => "northeast",
-            "Top left" => "northwest",
-            "Center" => "center",
-            _ => "southeast",
-        };
-        let alpha: f64 = opts.get("opacity").trim_end_matches('%').parse::<f64>()? / 100.;
-        let color = if opts.get("color") == "White" { "255,255,255" } else { "0,0,0" };
-        let margin = if gravity == "center" { 0. } else { (points * 0.7).round() };
-        let font = job.exec(Command::new("fc-match").args(["-f", "%{file}", "sans:bold"]))?;
-        // ImageMagick expands % and \ and reads a file after a leading @.
-        let mut literal = text.replace('\\', "\\\\").replace('%', "%%");
-        if literal.starts_with('@') {
-            literal.insert(0, '\\');
-        }
-        let mut cmd = read(job);
-        cmd.args(["-font", font.trim(), "-pointsize", &format!("{points:.1}"), "-gravity", gravity]);
-        cmd.args(["-fill", &format!("rgba({color},{alpha})"), "-annotate", &format!("+{margin}+{margin}"), &literal]);
         save(job, cmd, &job.ext(), "")
     },
 };

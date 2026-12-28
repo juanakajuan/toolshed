@@ -1,6 +1,6 @@
 # Toolshed
 
-54 small file, media, PDF, text and developer tools in one window, for Linux. Written in Rust with [GPUI](https://www.gpui.rs).
+102 small file, media, PDF, text and developer tools in one window, for Linux. Written in Rust with [GPUI](https://www.gpui.rs).
 
 ![Home page](docs/home.png)
 
@@ -11,11 +11,36 @@ A personal project. The layout is inspired by [Toolbox for Mac](https://mactoolb
 ```sh
 cargo run --release                          # the home page
 cargo run --release -- compress-video a.mov  # one tool, with files
-cargo run --release -- --help                # every tool's name
-./install.sh                                 # adds it to ~/.local/bin and the app menu
+cargo run --release -- --quick               # the quick launcher
+./install.sh                                 # adds it to ~/.local/bin, the app menu and Dolphin's right-click menu
 ```
 
-Results go to a new dated folder in Downloads for each run. Change the location in Settings. Originals are never changed, except by Batch Rename (which has Undo) and Find Duplicates (which uses the Trash).
+Results go to a new dated folder in Downloads for each run. Change the location in Settings.
+
+Tools that make files never change the originals. These tools do change or remove things, and ask or offer Undo first:
+
+- Batch Rename and Organize Downloads rename and move files, with Undo.
+- Find Duplicates and Uninstall App move files to the Trash. Uninstall App also removes the app.
+- Storage Explorer moves files to the Trash. Clearing caches and emptying the Trash can't be undone.
+- Fix App That Won't Open can make a file runnable.
+
+## Command line and AI agents
+
+```sh
+toolshed list                                    # every tool
+toolshed run compress-images --help              # the options of a tool
+toolshed run compress-images -o small *.jpg      # runs without a window
+toolshed mcp                                     # an MCP server over standard input and output
+```
+
+## What goes online
+
+Only these tools, and only when you use them:
+
+- Download Video and Web Page to PDF open the links you give them.
+- Coordinate Picker loads its map and search from OpenStreetMap.
+- Network Speed Test uses speed.cloudflare.com and up to 450 MB.
+- Transcribe and Text to Speech download a model or voice the first time.
 
 ## Programs it uses
 
@@ -28,9 +53,23 @@ A tool whose program is missing says so when you run it.
 | Poppler, Ghostscript | PDFs |
 | Tesseract and a language, such as `tesseract-data-eng` | Reading text in images |
 | LibreOffice | Word, PowerPoint and Excel files |
+| Chromium, Chrome or Brave | Markdown to PDF, Web Page to PDF |
 | bsdtar (libarchive) | Archives |
+| ZBar | Reading QR codes and barcodes |
+| Ollama and a model, such as `gemma3:4b` | Summarize, Translate, Ask a Document |
+| `python-openai-whisper` or whisper.cpp | Transcribe, automatic subtitles |
+| `piper-tts` or `espeak-ng` | Text to Speech |
+| yt-dlp | Download Video |
+| Spectacle or an xdg desktop portal | Screenshot, Capture Text, Color Picker, Record Screen |
+| GStreamer with `gst-plugin-pipewire` and the base, good and ugly plugins | Record Screen on Wayland |
+| `libpulse`, `pipewire-audio` | Record Audio |
+| `wl-clipboard`, or `xclip` on X11 | Clipboard History, Copy Image |
 | NetworkManager | Wi-Fi passwords |
-| systemd, and kde-inhibit on KDE | Keep Awake |
+| systemd, and kde-inhibit on KDE | Keep Awake, Login & Background Items |
+| `curl` | Coordinate Picker, Network Speed Test, voices, Ollama |
+| `udisks2`, `upower`, `ddcutil`, `flatpak`, `pacman-contrib`, `polkit`, `binutils` | Linux tools |
+
+Clean Keyboard needs your user in the `input` group. The tool shows how.
 
 ## Add a tool
 
@@ -39,12 +78,12 @@ A tool whose program is missing says so when you run it.
 
 Tools that need their own screen go in `src/ui/screens/`.
 
-What is not built yet is listed in [FEATURES.md](FEATURES.md).
+Known gaps are listed in [FEATURES.md](FEATURES.md). After adding text, run `scripts/missing-strings.py` to see what has no Spanish yet.
 
 ## Credits
 
-Fonts: Inter and JetBrains Mono (SIL Open Font License). Icons: Lucide (ISC). Passphrase words: EFF short word list (CC BY 3.0 US). The font and icon licenses are in `assets/`.
+Fonts: Inter, JetBrains Mono, Dancing Script and Mrs Saint Delafield (SIL Open Font License), Homemade Apple (Apache 2.0). Icons: Lucide (ISC). Passphrase words: EFF short word list (CC BY 3.0 US). Models: YuNet for faces (MIT), U-2-Net for backgrounds (Apache 2.0). The font, icon and model licenses are in `assets/`.
 
 ## License
 
-[MIT](LICENSE). The bundled fonts, icons and word list keep their own licenses, listed under Credits.
+[MIT](LICENSE). The bundled fonts, icons, models and word list keep their own licenses, listed under Credits.

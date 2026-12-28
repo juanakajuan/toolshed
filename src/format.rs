@@ -23,6 +23,9 @@ pub fn size(bytes: u64) -> String {
 }
 
 pub fn count(n: usize, noun: &str) -> String {
+    if let Some(text) = crate::i18n::count(n, noun) {
+        return text;
+    }
     if n == 1 { format!("1 {noun}") } else { format!("{} {noun}s", thousands(n as u64)) }
 }
 
