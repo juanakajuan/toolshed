@@ -2,7 +2,7 @@
 # Builds Toolshed and installs it for the current user.
 # With --no-menu, leaves out the right-click menu for the file manager.
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 cargo build --release --locked
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 install -Dm755 target/release/toolshed "$HOME/.local/bin/toolshed"

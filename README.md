@@ -12,7 +12,7 @@ A personal project. The layout is inspired by [Toolbox for Mac](https://mactoolb
 cargo run --release                          # the home page
 cargo run --release -- compress-video a.mov  # one tool, with files
 cargo run --release -- --quick               # the quick launcher
-./install.sh                                 # adds it to ~/.local/bin, the app menu and Dolphin's right-click menu
+./scripts/deploy.sh                          # adds it to ~/.local/bin, the app menu and Dolphin's right-click menu
 ```
 
 Results go to a new dated folder in Downloads for each run. Change the location in Settings.
