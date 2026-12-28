@@ -151,10 +151,15 @@ impl TextView {
             let text = self.input.read(cx).text().to_string();
             drafts::note(self.tool.id, &text, cx);
         }
-        if self.spec.verb.is_none() {
-            return self.run(cx);
-        }
         self.stop(cx);
+        if self.spec.verb.is_none() {
+            // Typing replaces this task, so only a pause runs the tool.
+            self.work = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                let _ = this.update(cx, |this, cx| this.run(cx));
+            });
+            return;
+        }
         self.reset(cx);
     }
 

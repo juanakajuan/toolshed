@@ -1,6 +1,7 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
-use gpui::{Context, Entity, ExternalPaths, FontWeight, IntoElement, Window, div, prelude::*, px};
+use gpui::{Context, Entity, ExternalPaths, FontWeight, IntoElement, Task, Window, div, prelude::*, px};
 
 use crate::catalog::Tool;
 use crate::drafts;
@@ -16,6 +17,7 @@ pub struct WordsView {
     tool: &'static Tool,
     editor: Entity<Editor>,
     counts: Counts,
+    work: Task<()>,
 }
 
 impl WordsView {
@@ -29,7 +31,7 @@ impl WordsView {
             }
         })
         .detach();
-        let mut view = Self { tool, editor, counts: count_words("") };
+        let mut view = Self { tool, editor, counts: count_words(""), work: Task::ready(()) };
         if let Some(file) = file {
             view.open(file, cx);
         } else if let Some(text) = drafts::load("words", cx) {
@@ -51,8 +53,16 @@ impl WordsView {
     }
 
     fn count(&mut self, cx: &mut Context<Self>) {
-        self.counts = count_words(self.editor.read(cx).text());
-        cx.notify();
+        let text = self.editor.read(cx).text().to_string();
+        self.work = cx.spawn(async move |this, cx| {
+            // Typing replaces this task, so only a pause counts.
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+            let counts = cx.background_spawn(async move { count_words(&text) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.counts = counts;
+                cx.notify();
+            });
+        });
     }
 
     fn stats(&self) -> String {
