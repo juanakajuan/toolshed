@@ -14,6 +14,8 @@ const WORKERS: usize = 4;
 /// Reads the input the right way up. Always followed by options and then [`save`].
 fn read(job: &Job) -> Command {
     let mut cmd = Command::new("magick");
+    // Several photos run at once, so more threads for each only compete for the same cores.
+    cmd.env("MAGICK_THREAD_LIMIT", "2");
     cmd.arg(&job.input().safe).arg("-auto-orient");
     cmd
 }
