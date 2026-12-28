@@ -44,3 +44,7 @@ What is not built yet is listed in [FEATURES.md](FEATURES.md).
 ## Credits
 
 Fonts: Inter and JetBrains Mono (SIL Open Font License). Icons: Lucide (ISC). Passphrase words: EFF short word list (CC BY 3.0 US). The font and icon licenses are in `assets/`.
+
+## License
+
+[MIT](LICENSE). The bundled fonts, icons and word list keep their own licenses, listed under Credits.
