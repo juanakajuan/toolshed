@@ -23,6 +23,20 @@ actions!(
     ]
 );
 
+/// Each undo step is a whole copy of the text, so long texts get fewer of them.
+const MOST_UNDO_BYTES: usize = 16_000_000;
+
+/// Keeps at most 200 steps, and always the last one.
+fn forget_oldest(undo: &mut Vec<Snapshot>) {
+    let mut bytes = 0;
+    let fit = undo.iter().rev().take(200).take_while(|(text, _)| {
+        bytes += text.len();
+        bytes <= MOST_UNDO_BYTES
+    });
+    let keep = fit.count().max(1);
+    undo.drain(..undo.len().saturating_sub(keep));
+}
+
 pub fn bind_keys(cx: &mut App) {
     const EDITOR: Option<&str> = Some("Editor");
     cx.bind_keys([
@@ -291,9 +305,7 @@ impl Editor {
         let continues = typing && self.composing.is_none() && self.undo.last().is_some_and(|(_, sel)| sel.end < range.start) && self.redo.is_empty();
         if !continues || self.text[..range.start].ends_with([' ', '\n']) {
             self.undo.push((self.text.clone(), self.selection.clone()));
-            if self.undo.len() > 200 {
-                self.undo.remove(0);
-            }
+            forget_oldest(&mut self.undo);
         }
         self.redo.clear();
         self.text = format!("{}{new}{}", &self.text[..range.start], &self.text[range.end..]).into();
