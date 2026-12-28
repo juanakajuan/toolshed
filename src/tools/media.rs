@@ -500,14 +500,40 @@ pub static EXTRACT_FRAMES: BatchSpec = BatchSpec {
     },
 };
 
-/// The palette graph that turns frames into a GIF.
-pub(super) fn gif_filter(opts: &Opts) -> String {
+/// Making the palette and the GIF in one go keeps every frame in memory. Past this, the video is read twice instead.
+const MOST_GIF_FRAMES: f64 = 500e6;
+
+/// Turns `seconds` of a video into a GIF. `input` adds the file to a command. Progress goes from `done` to the end.
+pub(super) fn gif(job: &Job, info: &Probe, seconds: f64, input: impl Fn(&mut Command), file: &str, done: f32) -> Result<()> {
+    const PALETTE: &str = "palettegen=stats_mode=diff";
+    const USE: &str = "paletteuse=dither=bayer:bayer_scale=4";
+    let opts = job.opts;
     let fps = opts.get("fps").trim_end_matches(" fps");
-    let scale = match opts.get("width").strip_suffix(" px") {
-        Some(width) => format!("scale='min({width},iw)':-1:flags=lanczos,"),
-        None => String::new(),
+    let (mut width, mut scale) = (f64::from(info.width), String::new());
+    if let Some(most) = opts.get("width").strip_suffix(" px") {
+        width = width.min(most.parse()?);
+        scale = format!(",scale='min({most},iw)':-1:flags=lanczos");
+    }
+    let height = width * f64::from(info.height) / f64::from(info.width.max(1));
+    let frames = format!("[0:v:0]fps={fps}{scale}");
+    let start = || {
+        let mut cmd = ffmpeg();
+        input(&mut cmd);
+        cmd
     };
-    format!("[0:v:0]fps={fps},{scale}split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4")
+    let mut cmd = start();
+    let mut done = done;
+    if width * height * 4. * fps.parse::<f64>()? * seconds > MOST_GIF_FRAMES {
+        let palette = job.work("palette.png");
+        job.exec(start().args(["-filter_complex", &format!("{frames},{PALETTE}"), "-frames:v", "1", "-update", "1"]).arg(&palette))?;
+        done += (1. - done) / 2.;
+        job.progress(done);
+        cmd.arg("-i").arg(palette).args(["-filter_complex", &format!("{frames}[a];[a][1:v]{USE}")]);
+    } else {
+        cmd.args(["-filter_complex", &format!("{frames},split[a][b];[a]{PALETTE}[p];[b][p]{USE}")]);
+    }
+    cmd.args(["-loop", if opts.on("loop") { "0" } else { "-1" }]).arg(job.work(file));
+    encode_from(job, &mut cmd, seconds, done)
 }
 
 pub static VIDEO_TO_GIF: BatchSpec = BatchSpec {
@@ -541,11 +567,10 @@ pub static VIDEO_TO_GIF: BatchSpec = BatchSpec {
         let info = probe(job, &job.input().safe)?;
         let opts = job.opts;
         let (start, end) = if opts.on("part") { range(opts, info.duration)? } else { (0., info.duration) };
-        let mut cmd = ffmpeg();
-        cmd.args(["-ss", &start.to_string(), "-to", &end.to_string()]).arg("-i").arg(&job.input().safe);
-        cmd.args(["-filter_complex", &gif_filter(opts)]);
-        cmd.args(["-loop", if opts.on("loop") { "0" } else { "-1" }]).arg(job.work("out.gif"));
-        encode(job, &mut cmd, end - start)?;
+        let input = |cmd: &mut Command| {
+            cmd.args(["-ss", &start.to_string(), "-to", &end.to_string()]).arg("-i").arg(&job.input().safe);
+        };
+        gif(job, &info, end - start, input, "out.gif", 0.)?;
         Ok(one(job, "out.gif", format!("{}.gif", job.stem())))
     },
 };
