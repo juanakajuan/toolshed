@@ -621,7 +621,7 @@ impl CanvasView {
                 self.go(first.min(self.pages.len() - 1), cx);
             }
             Opened::Pdf { path, pdf, fields, note } => {
-                self.clear();
+                self.clear(cx);
                 self.pages = pdf.boxes.iter().enumerate().map(|(i, page_box)| page(0, i, Some(page_box.size()))).collect();
                 self.files = vec![path];
                 self.note = note.map(Into::into);
@@ -637,7 +637,7 @@ impl CanvasView {
                 self.go(0, cx);
             }
             Opened::Video { path, clip } => {
-                self.clear();
+                self.clear(cx);
                 self.pages = vec![page(0, 0, Some((clip.width as f32, clip.height as f32)))];
                 self.files = vec![path];
                 self.video = Some(Video { clip, turn: Turn::default(), frame: None, at: 0., wanted: Some(0.), reading: false });
@@ -648,12 +648,13 @@ impl CanvasView {
     }
 
     /// Closes everything that is open.
-    fn clear(&mut self) {
+    fn clear(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.loads.stop();
         self.loads = Arc::default();
         self.files.clear();
-        self.pages.clear();
+        // The window keeps what it has painted until told otherwise.
+        self.pages.drain(..).filter_map(|page| page.thumb).for_each(|thumb| cx.drop_image(thumb, None));
         self.current = 0;
         self.pdf = None;
         self.video = None;
@@ -676,14 +677,14 @@ impl CanvasView {
             return;
         }
         if !self.unsaved {
-            self.clear();
+            self.clear(cx);
             return cx.notify();
         }
         let answer = window.prompt(gpui::PromptLevel::Warning, "Close without saving?", Some("Your changes here will be lost. The original file stays as it is."), &["Close", "Cancel"], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
-                    this.clear();
+                    this.clear(cx);
                     cx.notify();
                 });
             }

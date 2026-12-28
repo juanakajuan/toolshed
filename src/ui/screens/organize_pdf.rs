@@ -328,7 +328,7 @@ impl OrganizeView {
         cx.notify();
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self, cx: &mut Context<Self>) {
         self.loads.stop();
         self.loads = Arc::default();
         self.sources.clear();
@@ -337,20 +337,21 @@ impl OrganizeView {
         self.redo.clear();
         self.selected.clear();
         self.pictures.clear();
-        self.turned.clear();
+        // The window keeps what it has painted until told otherwise.
+        self.turned.drain().for_each(|(_, picture)| cx.drop_image(picture, None));
         self.unsaved = false;
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.unsaved {
-            self.clear();
+            self.clear(cx);
             return cx.notify();
         }
         let answer = window.prompt(gpui::PromptLevel::Warning, "Close without saving?", Some("Your changes here will be lost. The original files stay as they are."), &["Close", "Cancel"], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
-                    this.clear();
+                    this.clear(cx);
                     cx.notify();
                 });
             }
