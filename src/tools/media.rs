@@ -1096,7 +1096,8 @@ pub fn strip(path: &Path, seconds: f64, folder: &Path) -> Result<Strip> {
     // Seeking to each frame is much faster than decoding a long video.
     let mut graph = String::new();
     for i in 0..FRAMES {
-        cmd.args(["-ss", &format!("{:.3}", seconds * (i as f64 + 0.5) / FRAMES as f64)]).arg("-i").arg(&path);
+        // Each input gets a decoder of its own, and by default each of those one thread and frame buffer per core.
+        cmd.args(["-threads", "2", "-ss", &format!("{:.3}", seconds * (i as f64 + 0.5) / FRAMES as f64)]).arg("-i").arg(&path);
         graph += &format!("[{i}:v:0]trim=end_frame=1,setpts=0,scale=128:96:force_original_aspect_ratio=increase,crop=128:96,setsar=1[f{i}];");
     }
     graph += &(0..FRAMES).map(|i| format!("[f{i}]")).collect::<String>();
