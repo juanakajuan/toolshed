@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use super::media::{AUDIO_OR_VIDEO, clock, ffmpeg, one, probe};
+use super::media::{AUDIO_OR_VIDEO, clock, encode_from, ffmpeg, gif_filter, one, probe};
 use crate::format;
 use crate::jobs::{BatchSpec, Hero, Job, Output, missing_program, separate};
 use crate::options::{Group, Opt, Opts};
@@ -483,38 +483,59 @@ pub static DOWNLOAD: BatchSpec = BatchSpec {
         Group {
             title: "",
             opts: &[
-                Opt::seg("kind", "Save", &["Video", "Audio only"], 0),
+                Opt::seg("kind", "Save", &["Video", "GIF", "Audio only"], 0),
                 Opt::menu("quality", "Quality", &["Best", "2160p", "1440p", "1080p", "720p", "480p"], 3).when(|o| o.get("kind") == "Video"),
-                Opt::seg("audio", "Format", &["M4A", "MP3"], 0).when(|o| o.get("kind") != "Video"),
+                Opt::menu("fps", "Frame rate", &["10 fps", "15 fps", "24 fps", "30 fps"], 1).when(|o| o.get("kind") == "GIF"),
+                Opt::menu("width", "Width", &["320 px", "480 px", "640 px", "800 px", "1080 px", "Original"], 1).when(|o| o.get("kind") == "GIF"),
+                Opt::toggle("loop", "Loop forever", true).when(|o| o.get("kind") == "GIF"),
+                Opt::seg("audio", "Format", &["M4A", "MP3"], 0).when(|o| o.get("kind") == "Audio only"),
                 Opt::toggle("playlist", "Whole playlists", false),
             ],
-            note: "Videos are saved as MP4. If a video doesn’t come in the size you chose, you get the next smaller one.",
+            note: "X GIFs are saved as animated GIFs automatically. GIF turns any clip into an animated GIF. Other videos are saved as MP4; if one doesn’t come in the size you chose, you get the next smaller one.",
         },
         Group { title: "", opts: &[], note: "This goes online: yt-dlp connects to the site in each link. Only save videos you made, or have the right to save." },
     ],
     run: |job| {
         let link = std::fs::read_to_string(&job.input().path)?;
         let opts = job.opts;
+        let kind = opts.get("kind");
+        let mut gif = kind == "GIF";
         let folder = job.work("got");
         std::fs::create_dir(&folder)?;
         let mut cmd = Command::new("yt-dlp");
         cmd.args(["--ignore-config", "--no-update", "--newline", "--no-simulate", "--progress", "--no-mtime"]);
+        cmd.args(["--print", "before_dl:META %(url)s"]);
         cmd.args(["--progress-template", "download:TS %(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s", "-o", "%(title).120B.%(ext)s"]);
-        cmd.args(if opts.on("playlist") { ["--yes-playlist", "-i"] } else { ["--no-playlist", "-I1"] }).arg("-P").arg(&folder);
-        if opts.get("kind") == "Video" {
+        if opts.on("playlist") {
+            cmd.args(["--yes-playlist", "-i"]);
+        } else if is_x_link(link.trim()) {
+            cmd.arg("-I1");
+        } else {
+            cmd.args(["--no-playlist", "-I1"]);
+        }
+        if kind == "Video" || kind == "GIF" {
             cmd.args(["-f", "bv*+ba/b", "--merge-output-format", "mp4", "--remux-video", "mp4"]);
+        }
+        if kind == "Video" {
             let size = opts.get("quality").trim_end_matches('p');
             cmd.args(["-S", &if size == "Best" { "res,ext".to_string() } else { format!("res:{size},ext") }]);
-        } else {
+        } else if kind == "Audio only" {
             let format = opts.get("audio").to_lowercase();
             cmd.args(["-x", "-f", "ba[ext=m4a]/ba/b", "--audio-format", &format, "--audio-quality", "0"]);
         }
+        cmd.arg("-P").arg(&folder);
         let ran = job.exec_lines(cmd.arg("--").arg(link.trim()), |line| {
+            if let Some(url) = line.strip_prefix("META ") {
+                if kind == "Video" && is_x_gif_url(url.trim()) {
+                    gif = true;
+                }
+                return;
+            }
             let Some((have, total)) = line.strip_prefix("TS ").and_then(|rest| rest.split_once(' ')) else { return };
             if let (Ok(have), Ok(total)) = (have.parse::<f32>(), total.parse::<f32>())
                 && total > 0.
             {
-                job.progress(have / total);
+                job.progress(have / total * if gif { 0.8 } else { 1. });
             }
         });
         let mut files: Vec<PathBuf> = std::fs::read_dir(&folder)?.flatten().map(|entry| entry.path()).collect();
@@ -530,9 +551,43 @@ pub static DOWNLOAD: BatchSpec = BatchSpec {
         if files.is_empty() {
             bail!("The site gave nothing to save");
         }
+        if gif {
+            let total = files.len();
+            let mut outputs = Vec::with_capacity(total);
+            for (i, source) in files.iter().enumerate() {
+                let info = probe(job, source)?;
+                if info.duration <= 0. || info.width == 0 {
+                    bail!("This file has no video to turn into a GIF");
+                }
+                let file = format!("gif-{i}.gif");
+                let mut cmd = ffmpeg();
+                cmd.arg("-i").arg(source).arg("-an").args(["-filter_complex", &gif_filter(opts)]);
+                cmd.args(["-loop", if opts.on("loop") { "0" } else { "-1" }]).arg(job.work(&file));
+                encode_from(job, &mut cmd, info.duration, 0.8 + 0.2 * i as f32 / total as f32)?;
+                let name = format!("{}.gif", source.file_stem().unwrap_or_default().to_string_lossy());
+                outputs.push(Output { path: job.work(&file), name });
+            }
+            return Ok(outputs);
+        }
         Ok(files.into_iter().map(|path| Output { name: format::file_name(&path), path }).collect())
     },
 };
+
+fn is_x_link(link: &str) -> bool {
+    let Ok(url) = url::Url::parse(link.trim()) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let host = host.strip_prefix("mobile.").unwrap_or(host);
+    host == "x.com" || host == "twitter.com"
+}
+
+/// X keeps GIFs as short MP4s under `tweet_video`.
+fn is_x_gif_url(url: &str) -> bool {
+    url.contains("video.twimg.com/tweet_video/")
+}
 
 /// The useful part of what yt-dlp says: no site tag, video id, cause or bug report advice.
 fn plain_error(text: &str) -> String {
@@ -581,5 +636,17 @@ mod tests {
     #[test]
     fn only_web_links() {
         assert_eq!(links("see https://a.com/x --exec=rm file:///etc/passwd https://a.com/x"), ["https://a.com/x"]);
+    }
+
+    #[test]
+    fn x_links_and_gifs() {
+        for link in ["https://x.com/user/status/1", "https://www.twitter.com/user/status/1", "http://mobile.x.com/user/status/1"] {
+            assert!(is_x_link(link), "{link:?}");
+        }
+        for link in ["https://youtube.com/watch?v=1", "https://x.com.evil.com/user/status/1", "not a link"] {
+            assert!(!is_x_link(link), "{link:?}");
+        }
+        assert!(is_x_gif_url("https://video.twimg.com/tweet_video/abc.mp4"));
+        assert!(!is_x_gif_url("https://video.twimg.com/ext_tw_video/123/pu/vid/abc.mp4"));
     }
 }

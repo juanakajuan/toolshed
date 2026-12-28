@@ -68,7 +68,7 @@ pub fn encode(job: &Job, cmd: &mut Command, seconds: f64) -> Result<()> {
 }
 
 /// Like [`encode`], when a part of the work is already done.
-fn encode_from(job: &Job, cmd: &mut Command, seconds: f64, done: f32) -> Result<()> {
+pub(super) fn encode_from(job: &Job, cmd: &mut Command, seconds: f64, done: f32) -> Result<()> {
     job.exec_lines(cmd, |line| {
         if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok())
             && seconds > 0.
@@ -500,6 +500,16 @@ pub static EXTRACT_FRAMES: BatchSpec = BatchSpec {
     },
 };
 
+/// The palette graph that turns frames into a GIF.
+pub(super) fn gif_filter(opts: &Opts) -> String {
+    let fps = opts.get("fps").trim_end_matches(" fps");
+    let scale = match opts.get("width").strip_suffix(" px") {
+        Some(width) => format!("scale='min({width},iw)':-1:flags=lanczos,"),
+        None => String::new(),
+    };
+    format!("[0:v:0]fps={fps},{scale}split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4")
+}
+
 pub static VIDEO_TO_GIF: BatchSpec = BatchSpec {
     verb: "Convert",
     noun: "videos",
@@ -531,17 +541,9 @@ pub static VIDEO_TO_GIF: BatchSpec = BatchSpec {
         let info = probe(job, &job.input().safe)?;
         let opts = job.opts;
         let (start, end) = if opts.on("part") { range(opts, info.duration)? } else { (0., info.duration) };
-        let fps = opts.get("fps").trim_end_matches(" fps");
-        let scale = match opts.get("width").strip_suffix(" px") {
-            Some(width) => format!("scale='min({width},iw)':-1:flags=lanczos,"),
-            None => String::new(),
-        };
         let mut cmd = ffmpeg();
         cmd.args(["-ss", &start.to_string(), "-to", &end.to_string()]).arg("-i").arg(&job.input().safe);
-        cmd.args([
-            "-filter_complex",
-            &format!("[0:v:0]fps={fps},{scale}split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4"),
-        ]);
+        cmd.args(["-filter_complex", &gif_filter(opts)]);
         cmd.args(["-loop", if opts.on("loop") { "0" } else { "-1" }]).arg(job.work("out.gif"));
         encode(job, &mut cmd, end - start)?;
         Ok(one(job, "out.gif", format!("{}.gif", job.stem())))

@@ -133,7 +133,7 @@ use Category::*;
 use Kind::{Batch, Text as TextTool};
 
 pub static TOOLS: &[Tool] = &[
-    tool("download-video", "Download Video", "Download", Video, "download", Kind::Screen(Screen::Download), Art::Rows(&[("Holiday.mp4", "Saved"), ("Lecture 4.mp4", "62%"), ("Interview.mp4", "18%")]), "Save videos from YouTube, X, TikTok and more."),
+    tool("download-video", "Download Video", "Download", Video, "download", Kind::Screen(Screen::Download), Art::Rows(&[("Holiday.mp4", "Saved"), ("Lecture 4.mp4", "62%"), ("Interview.mp4", "18%")]), "Save videos from YouTube, X, TikTok and more, and GIFs from X."),
     tool("compress-video", "Compress Video", "Compress", Video, "minimize-2", Batch(&media::COMPRESS_VIDEO), Art::Shrink { from: ("MOV", "1.4 GB"), to: ("MP4", "186 MB"), percent: "−87%" }, "Shrink video files while keeping them looking great."),
     tool("convert-video", "Convert Video", "Convert", Video, "repeat", Batch(&media::CONVERT_VIDEO), Art::Convert("MOV", &["MP4", "WebM", "MKV"]), "Change videos to MP4, MOV, WebM or MKV."),
     tool("resize-video", "Resize Video", "Resize", Video, "scaling", Batch(&media::RESIZE_VIDEO), Art::Resize("3840 × 2160", "1920 × 1080"), "Change the dimensions of videos to a preset or exact size."),
