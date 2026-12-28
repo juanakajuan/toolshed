@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -27,7 +27,29 @@ const SECRET: &str = "passwordManagerHint";
 #[derive(Clone)]
 enum What {
     Text(String),
-    Image(Arc<Image>),
+    Image(Arc<Copied>),
+}
+
+struct Copied {
+    image: Image,
+    /// What the list shows. Drawing the whole image there would keep it decoded, 33 MB for a 4K screenshot.
+    small: OnceLock<Arc<Image>>,
+}
+
+impl Copied {
+    fn what(format: ImageFormat, bytes: Vec<u8>) -> What {
+        What::Image(Arc::new(Self { image: Image::from_bytes(format, bytes), small: OnceLock::new() }))
+    }
+
+    /// Slow the first time.
+    fn small(&self) -> Arc<Image> {
+        let draw = || {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::load_from_memory(&self.image.bytes).ok()?.thumbnail(96, 96).into_rgba8().write_to(&mut png, image::ImageFormat::Png).ok()?;
+            Some(Image::from_bytes(ImageFormat::Png, png.into_inner()))
+        };
+        self.small.get_or_init(|| Arc::new(draw().unwrap_or_else(|| self.image.clone()))).clone()
+    }
 }
 
 #[derive(Clone)]
@@ -99,7 +121,7 @@ impl State {
                     .filter_map(|kept| {
                         let what = match (kept.text, kept.mime) {
                             (Some(text), _) => What::Text(text),
-                            (None, mime) => What::Image(Arc::new(Image::from_bytes(format_of(&mime?)?, std::fs::read(folder.join(&kept.id)).ok()?))),
+                            (None, mime) => Copied::what(format_of(&mime?)?, std::fs::read(folder.join(&kept.id)).ok()?),
                         };
                         Some(Clip { id: kept.id, what, at: kept.at, pinned: kept.pinned })
                     })
@@ -120,12 +142,12 @@ impl State {
         for clip in &self.clips {
             let (text, mime) = match &clip.what {
                 What::Text(text) => (Some(text.clone()), None),
-                What::Image(image) => {
+                What::Image(copied) => {
                     let path = folder.join(&clip.id);
                     if !path.exists() {
-                        write_private(&path, &image.bytes)?;
+                        write_private(&path, &copied.image.bytes)?;
                     }
-                    (None, Some(image.format.mime_type().to_string()))
+                    (None, Some(copied.image.format.mime_type().to_string()))
                 }
             };
             kept.push(Kept { id: clip.id.clone(), text, mime, at: clip.at, pinned: clip.pinned });
@@ -144,7 +166,7 @@ impl State {
     fn add(&mut self, what: What) {
         let bytes = match &what {
             What::Text(text) => text.as_bytes(),
-            What::Image(image) => &image.bytes,
+            What::Image(copied) => &copied.image.bytes,
         };
         let id = blake3::hash(bytes).to_hex()[..32].to_string();
         let pinned = self.clips.iter().any(|clip| clip.id == id && clip.pinned);
@@ -153,8 +175,8 @@ impl State {
         let (mut count, mut images) = (0, 0);
         self.clips.retain(|clip| {
             count += 1;
-            if let What::Image(image) = &clip.what {
-                images += image.bytes.len();
+            if let What::Image(copied) = &clip.what {
+                images += copied.image.bytes.len();
             }
             clip.pinned || (count <= MOST && images <= MOST_IMAGES)
         });
@@ -199,7 +221,7 @@ fn choose(types: &str, get: impl Fn(&str, u64) -> Option<Vec<u8>>) -> Option<Wha
     }
     let (kind, format) = types.iter().find_map(|kind| Some((*kind, format_of(kind)?)))?;
     let bytes = get(kind, MOST_IMAGE)?;
-    (!bytes.is_empty()).then(|| What::Image(Arc::new(Image::from_bytes(format, bytes))))
+    (!bytes.is_empty()).then(|| Copied::what(format, bytes))
 }
 
 fn watch(state: &Mutex<State>, tell: &async_channel::Sender<()>) -> Result<()> {
@@ -233,7 +255,7 @@ fn watch(state: &Mutex<State>, tell: &async_channel::Sender<()>) -> Result<()> {
             let what = capture(&LIST, &GET);
             let same = match (&what, state.lock().unwrap().clips.first()) {
                 (Some(What::Text(new)), Some(Clip { what: What::Text(old), .. })) => new == old,
-                (Some(What::Image(new)), Some(Clip { what: What::Image(old), .. })) => new.id == old.id,
+                (Some(What::Image(new)), Some(Clip { what: What::Image(old), .. })) => new.image.id == old.image.id,
                 _ => false,
             };
             if !same {
@@ -272,9 +294,9 @@ fn row(clip: &Clip) -> Row {
             let kind = if text.trim().starts_with("https://") || text.trim().starts_with("http://") { "link-2" } else { "file-text" };
             Row::new(&clip.id, kind, short, format!("{when} · {}", format::count(text.chars().count(), "character")))
         }
-        What::Image(image) => {
-            let mut row = Row::new(&clip.id, "image", "Image", format!("{when} · {}", format::size(image.bytes.len() as u64)));
-            row.picture = Some(Picture::Image(image.clone()));
+        What::Image(copied) => {
+            let mut row = Row::new(&clip.id, "image", "Image", format!("{when} · {}", format::size(copied.image.bytes.len() as u64)));
+            row.picture = Some(Picture::Image(copied.small()));
             row
         }
     };
@@ -301,6 +323,9 @@ impl Source for Clipboard {
     }
 
     fn load(&self) -> Result<Loaded> {
+        // Shrinks new images first, so the watcher never waits for that.
+        let images: Vec<Arc<Copied>> = self.state.lock().unwrap().clips.iter().filter_map(|clip| if let What::Image(copied) = &clip.what { Some(copied.clone()) } else { None }).collect();
+        images.iter().for_each(|copied| drop(copied.small()));
         let state = self.state.lock().unwrap();
         if let Some(problem) = state.problem.as_ref().filter(|_| state.clips.is_empty()) {
             anyhow::bail!("{problem}");
@@ -339,7 +364,7 @@ impl Source for Clipboard {
                 let clip = state.clips.iter().find(|clip| clip.id == id).context("That one is gone")?;
                 return Ok(Outcome::Copy(match &clip.what {
                     What::Text(text) => ClipboardItem::new_string(text.clone()),
-                    What::Image(image) => ClipboardItem::new_image(image),
+                    What::Image(copied) => ClipboardItem::new_image(&copied.image),
                 }));
             }
             _ => {}
