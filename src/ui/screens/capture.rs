@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyWindowHandle, Bounds, Context, CursorStyle, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Task, Window, canvas, div,
-    img, point, prelude::*, px,
+    img, point, prelude::*, px, retain_all,
 };
 use tempfile::TempDir;
 
@@ -370,7 +370,8 @@ impl Render for ScreenshotView {
             }
         };
         let main = card(&t).flex_1().min_w(px(0.)).p(px(11.)).flex().flex_col().child(bar).child(
-            div().flex_1().min_h(px(0.)).rounded(px(16.)).bg(t.inset).p(px(12.)).flex().items_center().justify_center().overflow_hidden().child(body),
+            // Images outside of a cache are never freed. This one goes with its picture or the page.
+            div().image_cache(retain_all(("shot", self.count))).flex_1().min_h(px(0.)).rounded(px(16.)).bg(t.inset).p(px(12.)).flex().items_center().justify_center().overflow_hidden().child(body),
         );
         tool_page(self.tool, &t, cx).child(div().flex_1().min_h(px(0.)).flex().gap(GAP).child(main).child(card(&t).w(SIDEBAR).flex_none().child(self.options.clone())))
     }
