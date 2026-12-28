@@ -5,7 +5,7 @@ use std::process::Command;
 
 use anyhow::{Result, bail};
 
-use super::docs::{LANGUAGE_NOTE, check_language, unite};
+use super::docs::{LANGUAGE_NOTE, check_language, tesseract, unite};
 use super::images::IMAGES;
 use super::name_or;
 use super::vision::{Photo, fill_rows};
@@ -576,7 +576,7 @@ fn save_page(job: &Job, i: usize, page: &Photo, look: Look, search: bool) -> Res
     }
     let image = job.work(if look == Look::BlackWhite { "page.tif" } else { "page.jpg" });
     job.exec(cmd.arg(&image))?;
-    job.exec(Command::new("tesseract").arg(&image).arg(out.with_extension("")).args(["-l", job.opts.get("lang"), "--dpi", &format!("{density:.0}"), "pdf"]))?;
+    job.exec(tesseract(2).arg(&image).arg(out.with_extension("")).args(["-l", job.opts.get("lang"), "--dpi", &format!("{density:.0}"), "pdf"]))?;
     if !out.exists() {
         bail!("Tesseract made no PDF. Its data folder may be missing the “pdf” config");
     }

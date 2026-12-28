@@ -11,6 +11,7 @@ use image::{Rgba, RgbaImage};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 
+use super::docs::tesseract;
 use super::draw::{self, Area, Face, LINE, Mark, Rgb, Shape};
 use crate::format;
 use crate::jobs::Job;
@@ -602,7 +603,7 @@ fn picture_page(job: &Job, file: &Path, ix: usize, page: &PageBox, areas: &[Area
         // Reads the painted picture, so only words that can still be seen come back as text.
         let (png, base) = (job.work("read.png"), job.work("read"));
         std::fs::write(&png, draw::png(&picture)?)?;
-        job.exec(Command::new("tesseract").arg(&png).arg(&base).args(["-l", language, "--dpi", &(dpi.round() as u32).to_string(), "-c", "textonly_pdf=1", "pdf"]))?;
+        job.exec(tesseract(2).arg(&png).arg(&base).args(["-l", language, "--dpi", &(dpi.round() as u32).to_string(), "-c", "textonly_pdf=1", "pdf"]))?;
         let text = Document::load(base.with_extension("pdf")).context("Tesseract made no text layer")?;
         let page = page_box(&text, *text.get_pages().values().next().context("Tesseract made no text layer")?);
         let copied = Copier::new(&text, &mut doc, false).page(&page, root)?;
