@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
-use gpui::{ClickEvent, Context, Entity, FontWeight, Hsla, IntoElement, ObjectFit, SharedString, Task, UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list, white};
+use gpui::{ClickEvent, Context, Entity, FontWeight, Hsla, IntoElement, ObjectFit, SharedString, Task, UniformListScrollHandle, Window, div, img, prelude::*, px, retain_all, uniform_list, white};
 use tempfile::TempDir;
 
 use super::options_panel::OptionsPanel;
@@ -324,6 +324,8 @@ impl Render for PagePicker {
                     .when(self.kind == Use::Keep, |d| d.child(button("all", "Select All").on_click(cx.listener(move |this, _, _, cx| this.set_all(write_ranges(&[(1, last)]), cx)))))
                     .child(button("none", "Clear").on_click(cx.listener(|this, _, _, cx| this.set_all(String::new(), cx)))),
             )
+            // Images outside of a cache are never freed. These go with their file or the page.
+            .image_cache(retain_all(SharedString::from(format!("pages of {:?}", self.file))))
             .child(
                 uniform_list(
                     "pages",
