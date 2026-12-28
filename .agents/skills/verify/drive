@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case ${1:-} in
+    doctor|ctrl-k|ctrl-f|quick|words|json) ;;
+    *) echo "Usage: $0 doctor|ctrl-k|ctrl-f|quick|words|json" >&2; exit 2 ;;
+esac
+export tool proof
+tool=$(realpath "${CARGO_TARGET_DIR:-target}/release/toolshed")
+test -x "$tool"
+proof=$(mktemp -d "/tmp/toolshed-$1.XXXXXXXX")
+echo "$proof"
+scratch=$(mktemp -d /tmp/toolshed-home.XXXXXXXX)
+cleanup() {
+    local status=$?
+    cd /
+    # The document portal can outlive its private session bus briefly.
+    for attempt in {1..50}; do
+        mountpoint -q "$scratch/doc" || break
+        sleep 0.1
+    done
+    rm -rf --one-file-system -- "$scratch" || status=1
+    echo "$status" > "$proof/exit-code"
+    exit "$status"
+}
+trap cleanup EXIT
+export HOME="$scratch" XDG_RUNTIME_DIR="$scratch" LC_ALL=C.UTF-8
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY XAUTHORITY XDG_ACTIVATION_TOKEN
+cd "$scratch"
+sha256sum "$tool" > "$proof/build"
+exec 2>"$proof/actions.log"
+set -x
+"$tool" list > "$proof/catalog"
+grep -q '^  word-counter ' "$proof/catalog"
+if [[ $1 == json ]]; then
+    printf '%s\n' '{ "b": 2, "a": 1 }' > "$proof/input.json"
+    "$tool" run json --indent=Minify --sort < "$proof/input.json" > "$proof/output.json"
+    diff -u <(echo '{"a":1,"b":2}') "$proof/output.json"
+    exit 0
+fi
+
+xvfb-run -d -w 1 -s '-screen 0 1600x1000x24' dbus-run-session -- bash -s -- "$1" <<'SESSION'
+set -euxo pipefail
+"$tool" > "$proof/app.log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+capture() {
+    sleep 0.4
+    magick import -window root "$proof/$1.png"
+}
+window() {
+    timeout 15 xdotool search --sync --onlyvisible --name "^$1$"
+}
+main=$(window Toolshed)
+test "/proc/$pid/exe" -ef "$tool"
+test -S "$XDG_RUNTIME_DIR/toolshed-_${DISPLAY#:}.sock"
+for attempt in {1..20}; do
+    capture home
+    colors=$(magick "$proof/home.png" -format %k info:)
+    if (( colors > 256 )); then break; fi
+done
+(( colors > 256 ))
+case $1 in
+    doctor) exit 0 ;;
+    words)
+        printf 'Pear pear plum.' > words.txt
+        timeout 8 "$tool" word-counter "$PWD/words.txt"
+        cmp words.txt <(printf 'Pear pear plum.')
+        cp words.txt "$proof/"
+        ;;
+    *)
+        if [[ $1 == quick ]]; then
+            timeout 8 "$tool" --quick
+            timeout 5 xdotool windowfocus --sync "$(window 'Toolshed Quick Launcher')"
+        else
+            timeout 5 xdotool windowfocus --sync "$main"
+            xdotool key "${1/-/+}"
+        fi
+        xdotool type --delay 40 'word counter'
+        capture results
+        xdotool key Return
+        ;;
+esac
+state=$HOME/.config/toolshed/state.json
+for attempt in {1..30}; do
+    if [[ -f $state ]] && jq -e '.recent[0] == "word-counter"' "$state"; then break; fi
+    sleep 0.1
+done
+capture opened
+cp "$state" "$proof/"
+jq -e '.recent[0] == "word-counter"' "$state"
+SESSION
