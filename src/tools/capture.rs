@@ -384,7 +384,7 @@ pub fn preview(path: &Path, dest: &Path) -> Result<(u32, u32)> {
     let size = image::image_dimensions(path)?;
     if size.0.max(size.1) > 8000 {
         run(Command::new("magick").arg(path).args(["-resize", "8000x8000>"]).arg(dest))?;
-    } else {
+    } else if std::fs::hard_link(path, dest).is_err() {
         std::fs::copy(path, dest)?;
     }
     Ok(size)
