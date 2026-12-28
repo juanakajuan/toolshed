@@ -1,0 +1,46 @@
+[package]
+name = "toolshed"
+version = "0.1.0"
+edition = "2024"
+description = "A personal toolbox of small media, document, file and developer tools for Linux"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
+async-channel = "2"
+base64 = "0.22"
+blake3 = "1"
+csv = "1"
+dirs = "6"
+gpui = { version = "0.3", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+lopdf = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+include_dir = "0.7"
+md-5 = "0.10"
+qrcode = { version = "0.14", default-features = false }
+rand = "0.9"
+regex = "1"
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+sha1 = "0.10"
+sha2 = "0.10"
+smallvec = "1"
+tempfile = "3"
+trash = "5"
+unicode-segmentation = "1"
+unicode_names2 = "1"
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+walkdir = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
