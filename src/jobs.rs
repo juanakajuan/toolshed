@@ -1,7 +1,7 @@
-//! Runs file tools. Each run writes to its own new folder and never touches the originals:
-//! tools produce files in a private work folder, and only finished files are moved out of it.
+//! Runs file tools without touching the originals: tools produce files in a private work
+//! folder, and only finished files are moved out of it into their destination.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::format;
 use crate::options::{Group, Opts};
+use crate::store::{Destinations, OutputKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hero {
@@ -305,8 +306,9 @@ pub fn size_of(path: &Path) -> u64 {
 }
 
 /// Starts a run in the background. In a combined run, everything reports as item 0.
-pub fn start(tool: &str, spec: &'static BatchSpec, files: Vec<PathBuf>, opts: Opts, root: &Path) -> Result<Run> {
-    let folder = new_folder(root, tool)?;
+pub fn start(tool: &str, spec: &'static BatchSpec, files: Vec<PathBuf>, opts: Opts, destinations: &Destinations) -> Result<Run> {
+    let work_root = destinations.base.clone();
+    std::fs::create_dir_all(&work_root).with_context(|| format!("could not create {}", work_root.display()))?;
     let batches: Vec<Vec<PathBuf>> = if (spec.combine)(&opts) {
         vec![files]
     } else {
@@ -314,11 +316,14 @@ pub fn start(tool: &str, spec: &'static BatchSpec, files: Vec<PathBuf>, opts: Op
     };
     let (tx, events) = async_channel::unbounded();
     let cancel = Arc::new(Cancel::default());
+    let destinations = destinations.clone();
+    let tool = tool.to_string();
 
-    let run = Run { events, cancel: cancel.clone(), folder: folder.clone() };
+    let run = Run { events, cancel: cancel.clone(), folder: work_root.clone() };
     std::thread::spawn(move || {
         let next = AtomicUsize::new(0);
         let placing = Mutex::new(());
+        let run_folders = Mutex::new(BTreeMap::new());
         std::thread::scope(|scope| {
             for _ in 0..spec.workers.min(batches.len()) {
                 scope.spawn(|| {
@@ -332,14 +337,12 @@ pub fn start(tool: &str, spec: &'static BatchSpec, files: Vec<PathBuf>, opts: Op
                         let report = |fraction| {
                             let _ = tx.send_blocking(Event::Progress(ix, fraction));
                         };
-                        let result = run_one(spec, files, &opts, &folder, ix, &cancel, &placing, &report);
+                        let result = run_one(spec, files, &opts, &work_root, &destinations, &tool, ix, &cancel, &placing, &run_folders, &report);
                         let _ = tx.send_blocking(Event::Finished(ix, result.map_err(|err| format!("{err:#}"))));
                     }
                 });
             }
         });
-        // Leaves the folder alone unless nothing was written to it.
-        let _ = std::fs::remove_dir(&folder);
     });
     Ok(run)
 }
@@ -369,21 +372,63 @@ pub fn with_job<T>(files: &[PathBuf], opts: &Opts, cancel: &Cancel, report: &(dy
     run(&Job { inputs, opts, work: work.path().to_path_buf(), cancel, report, note: Mutex::default() })
 }
 
+fn destination_folder(destinations: &Destinations, kind: OutputKind, tool: &str, run_folders: &Mutex<BTreeMap<PathBuf, PathBuf>>) -> Result<PathBuf> {
+    let base = destinations.folder_for(kind);
+    if !destinations.nested {
+        std::fs::create_dir_all(&base).with_context(|| format!("could not create {}", base.display()))?;
+        return Ok(base);
+    }
+    let mut made = run_folders.lock().unwrap();
+    if let Some(folder) = made.get(&base) {
+        return Ok(folder.clone());
+    }
+    let folder = new_folder(&base, tool)?;
+    made.insert(base, folder.clone());
+    Ok(folder)
+}
+
+fn copy_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_path(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(from, to).map(|_| ())
+    }
+}
+
+fn place(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_path(from, to)?;
+            if from.is_dir() { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_one(
     spec: &BatchSpec,
     files: &[PathBuf],
     opts: &Opts,
-    folder: &Path,
+    work_root: &Path,
+    destinations: &Destinations,
+    tool: &str,
     ix: usize,
     cancel: &Cancel,
     placing: &Mutex<()>,
+    run_folders: &Mutex<BTreeMap<PathBuf, PathBuf>>,
     report: &(dyn Fn(f32) + Sync),
 ) -> Result<Done> {
     let links = tempfile::tempdir().context("could not create a temporary folder")?;
     let inputs = link_inputs(files, links.path())?;
 
-    let work = tempfile::Builder::new().prefix(&format!(".working-{ix}-")).tempdir_in(folder)?;
+    let work = tempfile::Builder::new().prefix(&format!(".working-{ix}-")).tempdir_in(work_root)?;
     let job = Job { inputs, opts, work: work.path().to_path_buf(), cancel, report, note: Mutex::default() };
     let outputs = (spec.run)(&job)?;
     if outputs.is_empty() {
@@ -393,8 +438,10 @@ fn run_one(
     let _placing = placing.lock().unwrap();
     let mut done = Done { files: Vec::new(), bytes: 0, note: job.note.into_inner().unwrap() };
     for output in outputs {
-        let dest = free_path(folder, &output.name);
-        std::fs::rename(&output.path, &dest).with_context(|| format!("could not save {}", output.name))?;
+        let kind = OutputKind::of(Path::new(&output.name));
+        let folder = destination_folder(destinations, kind, tool, run_folders)?;
+        let dest = free_path(&folder, &output.name);
+        place(&output.path, &dest).with_context(|| format!("could not save {}", output.name))?;
         done.bytes += size_of(&dest);
         done.files.push(dest);
     }
@@ -419,4 +466,71 @@ pub fn collect(paths: &[PathBuf], spec: &BatchSpec) -> Vec<PathBuf> {
         })
         .filter(|path| spec.accepts.contains(&format::extension(path).as_str()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_video(job: &Job) -> Result<Vec<Output>> {
+        let path = job.work("out.mp4");
+        std::fs::write(&path, b"video")?;
+        Ok(vec![Output { path, name: "clip.mp4".into() }])
+    }
+
+    static VIDEO_SPEC: BatchSpec = BatchSpec {
+        verb: "Test",
+        noun: "files",
+        accepts: &[],
+        combine: separate,
+        hero: Hero::Output,
+        workers: 1,
+        groups: &[],
+        run: make_video,
+    };
+
+    fn run_video(destinations: &Destinations, input: &Path) -> PathBuf {
+        let run = start("Test Tool", &VIDEO_SPEC, vec![input.to_path_buf()], Opts::default(), destinations).unwrap();
+        let mut files = Vec::new();
+        while let Ok(event) = run.events.recv_blocking() {
+            if let Event::Finished(_, result) = event {
+                files = result.unwrap().files;
+            }
+        }
+        assert_eq!(files.len(), 1);
+        files.remove(0)
+    }
+
+    #[test]
+    fn saves_straight_into_the_kind_folder_by_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input.bin");
+        std::fs::write(&input, b"input").unwrap();
+        let videos = temp.path().join("Videos");
+        let mut destinations = Destinations::flat(temp.path().join("Downloads"));
+        destinations.kinds.insert(OutputKind::Video, videos.clone());
+
+        let saved = run_video(&destinations, &input);
+
+        assert_eq!(saved, videos.join("clip.mp4"));
+        assert!(saved.exists());
+    }
+
+    #[test]
+    fn makes_a_dated_folder_only_when_asked() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input.bin");
+        std::fs::write(&input, b"input").unwrap();
+        let videos = temp.path().join("Videos");
+        let mut destinations = Destinations::flat(temp.path().join("Downloads"));
+        destinations.nested = true;
+        destinations.kinds.insert(OutputKind::Video, videos.clone());
+
+        let saved = run_video(&destinations, &input);
+
+        assert_eq!(saved.file_name().unwrap(), "clip.mp4");
+        let run_folder = saved.parent().unwrap();
+        assert_eq!(run_folder.parent().unwrap(), videos);
+        assert!(run_folder.file_name().unwrap().to_string_lossy().starts_with("Test Tool "));
+    }
 }

@@ -7,7 +7,7 @@ use gpui::{ClipboardItem, Image, ImageFormat};
 
 use super::*;
 use crate::jobs::{Job, free_path};
-use crate::store::Store;
+use crate::store::{OutputKind, Store};
 use crate::tools::images::strip;
 use crate::ui::widgets::{bar, figure, title};
 
@@ -66,7 +66,12 @@ impl CanvasView {
             opts: self.options.read(cx).opts().clone(),
             copy,
         };
-        let root = Store::get(cx).output_root();
+        let kind = match self.does() {
+            Does::CropVideo => OutputKind::Video,
+            Does::CropPdf | Does::SignPdf | Does::FillForms | Does::RedactPdf => OutputKind::Documents,
+            _ => OutputKind::Images,
+        };
+        let root = Store::get(cx).destination_for(kind);
         let cancel = Arc::new(Cancel::default());
         self.busy = Some(Busy { cancel: cancel.clone(), progress: 0. });
         let (tx, steps) = async_channel::unbounded();

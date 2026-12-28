@@ -17,7 +17,7 @@ use crate::catalog::Tool;
 use crate::format;
 use crate::jobs::free_path;
 use crate::options::{Group, Opt, Opts};
-use crate::store::Store;
+use crate::store::{OutputKind, Store};
 use crate::theme::theme;
 use crate::tools::capture::{Area, Target, copy_image, preview, raise_on_kde, read_picture, scroll_capture, shoot};
 use crate::ui::editor::{Editor, Mode};
@@ -216,7 +216,7 @@ impl ScreenshotView {
     fn save(&mut self, cx: &mut Context<Self>) {
         let Some(shot) = &self.shot else { return };
         let jpeg = self.options.read(cx).opts().get("format") == "JPEG";
-        let (path, root) = (shot.path.clone(), Store::get(cx).output_root());
+        let (path, root) = (shot.path.clone(), Store::get(cx).destination_for(OutputKind::Images));
         cx.spawn(async move |_, cx| {
             let result = aside(move || {
                 std::fs::create_dir_all(&root)?;

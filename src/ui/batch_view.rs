@@ -185,6 +185,7 @@ impl BatchView {
 
     fn reset(&mut self) {
         self.phase = Phase::Idle;
+        self.folder = None;
         for file in &mut self.files {
             file.state = State::Waiting;
         }
@@ -222,7 +223,7 @@ impl BatchView {
         let opts = self.options.read(cx).opts().clone();
         self.combined = (self.spec.combine)(&opts);
         let paths = self.files.iter().map(|file| file.path.clone()).collect();
-        let run = match jobs::start(self.tool.name, self.spec, paths, opts, &Store::get(cx).output_root()) {
+        let run = match jobs::start(self.tool.name, self.spec, paths, opts, &Store::get(cx).destinations()) {
             Ok(run) => run,
             Err(err) => return toast_error(format!("{err:#}"), cx),
         };
@@ -256,6 +257,9 @@ impl BatchView {
             Event::Started(_) => rows.iter_mut().for_each(|file| file.state = State::Working(0.)),
             Event::Progress(_, fraction) => rows.iter_mut().for_each(|file| file.state = State::Working(fraction)),
             Event::Finished(_, Ok(done)) => {
+                if let Some(folder) = done.files.first().and_then(|path| path.parent()) {
+                    self.folder = Some(folder.to_path_buf());
+                }
                 for (i, file) in rows.iter_mut().enumerate() {
                     file.state = if i == 0 { State::Done(done.bytes, done.note.clone().into()) } else { State::Joined };
                 }
@@ -388,7 +392,7 @@ impl BatchView {
         let done = self.files.iter().filter(|file| matches!(file.state, State::Done(..) | State::Joined)).count();
         let failed = self.files.iter().filter(|file| matches!(file.state, State::Failed(_))).count();
         let finished = matches!(self.phase, Phase::Finished { .. });
-        let root = format::file_name(&Store::get(cx).output_root());
+        let root = self.folder.as_ref().map(|folder| format::file_name(folder)).unwrap_or_else(|| format::file_name(&Store::get(cx).output_root()));
         let status = match &self.phase {
             Phase::Idle => trf("Saves to {}", &[&root]),
             Phase::Running(_) => tr("Working…").to_string(),

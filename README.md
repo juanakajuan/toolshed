@@ -15,7 +15,7 @@ cargo run --release -- --quick               # the quick launcher
 ./scripts/deploy.sh                          # adds it to ~/.local/bin, the app menu and Dolphin's right-click menu
 ```
 
-Results go to a new dated folder in Downloads for each run. Change the location in Settings.
+Results go straight into Downloads by default, or into the folder you choose in Settings. Settings can also give each kind of result its own folder, such as Videos or Pictures, and turn on a dated folder for each run.
 
 Tools that make files never change the originals. These tools do change or remove things, and ask or offer Undo first:
 

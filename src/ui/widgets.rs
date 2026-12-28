@@ -290,7 +290,8 @@ pub fn pick_paths<V: 'static>(folders: bool, multiple: bool, cx: &mut Context<V>
 
 /// Writes a single result to the output folder and says where it went.
 pub fn save_result(name: &str, bytes: &[u8], cx: &mut App) {
-    let root = crate::store::Store::get(cx).output_root();
+    let kind = crate::store::OutputKind::of(std::path::Path::new(name));
+    let root = crate::store::Store::get(cx).destination_for(kind);
     let path = crate::jobs::free_path(&root, name);
     let written = std::fs::create_dir_all(&root).and_then(|()| std::fs::write(&path, bytes));
     match written {

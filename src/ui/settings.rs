@@ -1,12 +1,14 @@
 //! The settings popover.
 
+use std::path::PathBuf;
+
 use gpui::{Context, Div, IntoElement, PathPromptOptions, SharedString, Stateful, div, prelude::*, px};
 
 use super::shell::Shell;
 use super::widgets::{button, segments, shadow, small, switch, title, toast, toast_error};
 use crate::app::{self, Shortcut};
 use crate::i18n::{self, tr, trf};
-use crate::store::{Appearance, Language, Store};
+use crate::store::{Appearance, Language, OutputKind, Store};
 use crate::theme::{self, Theme};
 use crate::{desktop, drafts, format};
 
@@ -38,6 +40,8 @@ impl Shell {
         };
         let folder = format::tilde(&store.output_root());
         let custom = store.output_dir.is_some();
+        let nested = store.nested_results;
+        let kind_dirs: Vec<(OutputKind, Option<PathBuf>)> = OutputKind::ALL.into_iter().map(|kind| (kind, store.kind_dirs.get(&kind).cloned())).collect();
         let (keeps_text, background, shortcut) = (!store.forget_text, store.background, store.shortcut);
         let shortcut_note = match app::shortcut_state(cx) {
             Shortcut::Off => tr("Opens the launcher from any app while Toolshed runs. Your desktop asks which keys to use.").to_string(),
@@ -93,7 +97,64 @@ impl Shell {
                     })))
                     .when(custom, |d| d.child(button("reset-folder", "Use Downloads").on_click(|_, _, cx| Store::update(cx, |store| store.output_dir = None)))),
             )
-            .child(small("Each run gets its own dated folder. Your originals are never changed.", t.text_soft));
+            .child(toggle("nested-results", "Keep each run in its own folder", tr("Off saves straight into the folder above. On gives every run a dated folder."), nested, t).on_click(|_, _, cx| {
+                Store::update(cx, |store| store.nested_results = !store.nested_results);
+            }))
+            .child(small("Your originals are never changed.", t.text_soft));
+
+        let by_kind = section("Folders by kind", t)
+            .child(small("Choose a folder for each kind of result. Unset kinds go to the results folder.", t.text_soft))
+            .children(kind_dirs.into_iter().map(|(kind, dir)| {
+                let shown = dir.as_ref().map(|path| format::tilde(path)).unwrap_or_else(|| tr("Same as results folder").to_string());
+                let reset = dir.is_some();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .flex_none()
+                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(tr(kind.label())).child(small(shown, t.text_soft).truncate()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(5.))
+                            .child(button(("kind-folder", kind as usize), "Choose Folder…").on_click(cx.listener(move |_, _, _, cx| {
+                                let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+                                cx.spawn(async move |_, cx| {
+                                    let picked = picked.await;
+                                    cx.update(|cx| match picked {
+                                        Ok(Ok(Some(paths))) => {
+                                            if let Some(path) = paths.into_iter().next() {
+                                                Store::update(cx, |store| {
+                                                    store.kind_dirs.insert(kind, path);
+                                                });
+                                            }
+                                        }
+                                        Ok(Err(err)) => toast_error(err, cx),
+                                        _ => {}
+                                    });
+                                })
+                                .detach();
+                            })))
+                            .when(reset, |d| {
+                                d.child(button(("kind-reset", kind as usize), "Reset").on_click(move |_, _, cx| {
+                                    Store::update(cx, |store| {
+                                        store.kind_dirs.remove(&kind);
+                                    });
+                                }))
+                            }),
+                    )
+            }))
+            .child(button("use-my-folders", "Use My Folders").on_click(|_, _, cx| {
+                Store::update(cx, |store| {
+                    for kind in OutputKind::ALL {
+                        if let Some(dir) = kind.system_dir() {
+                            store.kind_dirs.insert(kind, dir);
+                        }
+                    }
+                });
+            }));
 
         let privacy = section("Privacy", t)
             .child(toggle("keep-text", "Keep typed text", tr("For 7 days after closing, only on this computer. Never for passwords, tokens, hashes and Base64."), keeps_text, t).on_click(|_, _, cx| {
@@ -155,6 +216,7 @@ impl Shell {
             .child(title(tr("Settings"), 17.))
             .child(look)
             .child(results)
+            .child(by_kind)
             .child(privacy)
             .child(desktop)
     }
